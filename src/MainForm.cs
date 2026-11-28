@@ -1,0 +1,1596 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+// The window: relay locations grouped by region with live ping, the Block Europe preset,
+// Apply / Unblock all, the firewall banner, and the auto-unblock watcher for Deadlock.
+sealed class MainForm : Form
+{
+    static readonly Color GoodColor = Color.FromArgb(0, 122, 61);
+    static readonly Color BadColor = Color.FromArgb(196, 32, 32);
+    static readonly Color PendingColor = Color.FromArgb(176, 96, 0);
+    static readonly Color AccentColor = Color.FromArgb(0, 95, 184);
+
+    const int SideWidth = 215;
+    const int PingIntervalMs = 15000;
+    const int GamePollIntervalMs = 3000;
+    const int ClosedPollsBeforeUnblock = 2;   // about 6 seconds without deadlock.exe before blocks come off
+
+    readonly IFirewall firewall;
+    readonly IPinger pinger;
+    readonly IProcessProbe gameProbe;
+    readonly SdrConfigService configService;
+    readonly AppSettings settings;
+
+    // Every firewall read or write goes through this gate, one at a time.
+    readonly System.Threading.SemaphoreSlim firewallGate = new System.Threading.SemaphoreSlim(1, 1);
+
+    SdrConfig config;
+    List<RelayPop> pops = new List<RelayPop>();
+    Dictionary<string, HashSet<string>> blocked = NewCodeMap();   // this app's rules: location code -> IPs
+    Dictionary<string, int> pings = NewPingMap();                 // location code -> ms, -1 = no reply
+    FirewallStatus firewallStatus;
+
+    int busyCount;              // > 0 while the relay list loads or rules are being changed
+    bool changingRules;         // true only while rules are actually being added or removed
+    string lastFirewallError;   // a read error that repeats every refresh is logged once
+    bool pinging;
+    bool pingAgain;
+    int pingGeneration;
+    bool suppressCheckEvents;
+    bool updatingRows;
+    bool closeConfirmed;
+    bool gameSeenRunning;
+    int gameClosedPolls;
+
+    Label sourceLabel;
+    Label firewallLabel;
+    Label gameLabel;
+    Label pendingLabel;
+    BufferedListView list;
+    Button blockEuropeButton;
+    Button applyButton;
+    Button blockAllButton;
+    Button unblockAllButton;
+    Button refreshPingButton;
+    Button reloadButton;
+    Button testButton;
+    Button copyReportButton;
+    CheckBox autoUnblockCheck;
+    TextBox logBox;
+    readonly List<string> recentLog = new List<string>();   // last log lines, for Copy report
+    int copyClicks;                                          // so an earlier click can't reset "Copied ✓" early
+
+    // What the log last said, so background checks only add a line when something changes.
+    string loggedFirewall;                 // firewall summary
+    HashSet<string> loggedRules;           // this app's rules (null until the first read)
+    string loggedPingState;                // which locations were silent or leaking
+    bool logNextPing = true;               // the next ping round is logged whatever it finds
+    bool? loggedGameRunning;
+    string loggedGameProbeError;
+    string lastSelfTest = "not run this session";
+    readonly Timer pingTimer = new Timer { Interval = PingIntervalMs };
+    readonly Timer gameTimer = new Timer { Interval = GamePollIntervalMs };
+    readonly ToolTip tips = new ToolTip();
+
+    public MainForm(IFirewall firewall, IPinger pinger, IProcessProbe gameProbe, SdrConfigService configService, AppSettings settings)
+    {
+        this.firewall = firewall;
+        this.pinger = pinger;
+        this.gameProbe = gameProbe;
+        this.configService = configService;
+        this.settings = settings;
+        BuildUi();
+    }
+
+    // ---------------------------------------------------------------- layout
+
+    void BuildUi()
+    {
+        SuspendLayout();
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        Font = SystemFonts.MessageBoxFont;
+        Text = AppInfo.Name + " " + AppInfo.Version;
+        ClientSize = new Size(960, 720);
+        MinimumSize = new Size(800, 600);
+        StartPosition = FormStartPosition.CenterScreen;
+        Padding = new Padding(12);
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+        catch (Exception) { /* keep the default icon */ }
+
+        var title = new Label { Text = AppInfo.Name, AutoSize = true, Font = new Font(Font.FontFamily, 14f, FontStyle.Bold), Margin = new Padding(0, 0, 0, 6) };
+        sourceLabel = InfoLabel("Loading Valve's relay list…");
+        firewallLabel = InfoLabel("Checking Windows Firewall…");
+        firewallLabel.Font = new Font(Font, FontStyle.Bold);
+        gameLabel = InfoLabel("Deadlock: checking…");
+        var header = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(0, 0, 0, 10)
+        };
+        header.Controls.AddRange(new Control[] { title, sourceLabel, firewallLabel, gameLabel });
+
+        list = new BufferedListView
+        {
+            Dock = DockStyle.Fill, View = View.Details, CheckBoxes = true, FullRowSelect = true, HideSelection = false, ShowGroups = true, MultiSelect = true,
+            ShowItemToolTips = true
+        };
+        list.Columns.Add("Location", 225);
+        list.Columns.Add("Code", 52);
+        list.Columns.Add("Relays", 55, HorizontalAlignment.Right);
+        list.Columns.Add("Ping", 70, HorizontalAlignment.Right);
+        list.Columns.Add("Status", 240);
+
+        blockEuropeButton = SideButton("Block Europe", "Ticks every European relay location and applies it right away.");
+        blockEuropeButton.UseVisualStyleBackColor = false;
+        blockEuropeButton.BackColor = AccentColor;
+        blockEuropeButton.ForeColor = Color.White;
+        blockEuropeButton.FlatStyle = FlatStyle.Flat;
+        blockEuropeButton.FlatAppearance.BorderSize = 0;
+        blockEuropeButton.Font = new Font(Font, FontStyle.Bold);
+        applyButton = SideButton("Apply ticks", "Adds or removes firewall rules so they match the ticked rows.");
+        pendingLabel = SideNote("No pending changes");
+        blockAllButton = SideButton("Block all",
+            "Blocks every location right away. Deadlock then has no servers to use until you unblock some: untick them and Apply, or use Unblock all.",
+            half: true);
+        unblockAllButton = SideButton("Unblock all", "Removes every rule this app created. Other firewall rules are never touched.", half: true);
+        autoUnblockCheck = new CheckBox
+        {
+            Text = "Auto-unblock when Deadlock closes", AutoSize = false, Size = new Size(SideWidth, 40),
+            Checked = settings.AutoUnblock, Margin = new Padding(3, 8, 3, 8)
+        };
+        tips.SetToolTip(autoUnblockCheck, "While this window is open, blocks are removed a few seconds after deadlock.exe exits.");
+        refreshPingButton = SideButton("Refresh ping", "Pings every location again.", half: true);
+        reloadButton = SideButton("Reload list", "Downloads Valve's relay list again.", half: true);
+        testButton = SideButton("Test this PC",
+            "Briefly blocks one far-away relay to check that this PC can add, enforce and remove firewall rules. Your own blocks aren't touched.",
+            half: true);
+        copyReportButton = SideButton("Copy report",
+            "Copies a short report (firewall state, blocks, ping, recent log) to paste into a message. Your Windows user folder is masked.",
+            half: true);
+        // Blocking mid-match is covered by the question the app asks whenever Deadlock is running.
+        Label tip = SideNote("Click a region's heading, like Asia, to block all of it.\n\n"
+                             + "\"Blocked ✓\" means those relays stopped answering ping, so the block works.");
+        tip.Margin = new Padding(3, 12, 3, 0);
+
+        // Extra width for a vertical scrollbar, so a small window never also gets a horizontal one.
+        var side = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Right, Width = SideWidth + 22 + SystemInformation.VerticalScrollBarWidth, FlowDirection = FlowDirection.TopDown,
+            WrapContents = false, AutoScroll = true, Padding = new Padding(14, 0, 0, 0)
+        };
+        side.Controls.AddRange(new Control[]
+        {
+            blockEuropeButton, applyButton, pendingLabel, ButtonPair(blockAllButton, unblockAllButton), autoUnblockCheck,
+            ButtonPair(refreshPingButton, reloadButton), ButtonPair(testButton, copyReportButton), tip
+        });
+
+        logBox = new TextBox
+        {
+            Dock = DockStyle.Bottom, Height = 118, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+            BackColor = SystemColors.Window, Font = new Font("Consolas", 8.5f)
+        };
+        var gap = new Panel { Dock = DockStyle.Bottom, Height = 10 };
+
+        // Docking runs in reverse order of adding: header and log span the full width,
+        // the side panel sits between them, and the list fills what's left.
+        Controls.Add(list);
+        Controls.Add(side);
+        Controls.Add(gap);
+        Controls.Add(logBox);
+        Controls.Add(header);
+        ResumeLayout(false);
+        PerformLayout();
+    }
+
+    Button SideButton(string text, string tooltip, bool half = false)
+    {
+        int width = half ? (SideWidth - 6) / 2 : SideWidth;   // two half buttons plus margins fit the width of one full one
+        var button = new Button { Text = text, Width = width, Height = 32, Margin = new Padding(3, 3, 3, 6), UseVisualStyleBackColor = true };
+        tips.SetToolTip(button, tooltip);
+        return button;
+    }
+
+    static FlowLayoutPanel ButtonPair(Button left, Button right)
+    {
+        var row = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.LeftToRight, WrapContents = false, AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty, Padding = Padding.Empty
+        };
+        row.Controls.Add(left);
+        row.Controls.Add(right);
+        return row;
+    }
+
+    static Label SideNote(string text) =>
+        new Label { Text = text, AutoSize = true, MaximumSize = new Size(SideWidth, 0), ForeColor = SystemColors.GrayText, Margin = new Padding(3, 0, 3, 10) };
+
+    static Label InfoLabel(string text) =>
+        new Label { Text = text, AutoSize = true, Margin = new Padding(0, 2, 0, 2) };
+
+    // ---------------------------------------------------------------- lifecycle
+
+    protected override async void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        bool shrunk = FitToScreen();
+        blockEuropeButton.Click += OnBlockEuropeClick;
+        applyButton.Click += OnApplyClick;
+        blockAllButton.Click += OnBlockAllClick;
+        unblockAllButton.Click += OnUnblockAllClick;
+        refreshPingButton.Click += OnRefreshPingClick;
+        reloadButton.Click += OnReloadClick;
+        testButton.Click += OnTestClick;
+        copyReportButton.Click += OnCopyReportClick;
+        autoUnblockCheck.CheckedChanged += OnAutoUnblockChanged;
+        list.ItemChecked += OnItemChecked;
+        list.MouseDown += OnListMouseDown;
+        list.MouseMove += OnListMouseMove;
+        list.Resize += OnListResize;
+        pingTimer.Tick += OnPingTimerTick;
+        gameTimer.Tick += OnGameTimerTick;
+        firewall.SetLogger(Log);
+        pinger.SetLogger(Log);
+        configService.Log = Log;
+
+        ScaleColumnsForDpi();
+        Log(AppInfo.Name + " " + AppInfo.Version + " started. Log file: " + FileLog.PathName);
+        Log("System: " + SafeDescribeSystem() + ".");
+        Log("Settings: auto-unblock " + (settings.AutoUnblock ? "on" : "off") + ", "
+            + Plural(settings.KnownCodes.Count, "remembered location code") + ".");
+        if (settings.LoadProblem != null)
+            Log("Couldn't read the saved settings, so the defaults are used: " + settings.LoadProblem);
+        if (shrunk)
+            Log("Shrank the window to fit the screen: " + Width + "×" + Height + ".");
+        try
+        {
+            await ReloadAsync();
+            await OfferToRemoveLeftoverBlocksAsync();   // before the timers start, so nothing changes underneath the question
+        }
+        finally
+        {
+            // Even if loading hit an error, keep watching Deadlock and pinging: otherwise auto-unblock would be
+            // off for the whole session without any sign of it.
+            if (!IsDisposed)
+            {
+                pingTimer.Start();
+                gameTimer.Start();
+            }
+        }
+        await PollGameAsync();
+    }
+
+    // The window is laid out at 960×720 and Windows scales it with the display scaling, so at 150 % on a 1080p
+    // laptop, or on a 1366×768 screen, it's taller than the screen and the log ends up under the taskbar.
+    // Shrink it to the screen it opens on (the one under the mouse, as CenterScreen uses) and centre it.
+    bool FitToScreen()
+    {
+        Rectangle area = Screen.FromPoint(MousePosition).WorkingArea;
+        if (Width <= area.Width && Height <= area.Height)
+            return false;
+        MinimumSize = new Size(Math.Min(MinimumSize.Width, area.Width), Math.Min(MinimumSize.Height, area.Height));
+        Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
+        CenterToScreen();
+        return true;
+    }
+
+    protected override async void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (e.Cancel || closeConfirmed)
+            return;
+        if (e.CloseReason == CloseReason.WindowsShutDown || e.CloseReason == CloseReason.TaskManagerClosing)
+        {
+            Log((e.CloseReason == CloseReason.WindowsShutDown ? "Windows is shutting down" : "Task Manager is closing the app")
+                + (blocked.Count > 0 ? ", so the blocks stay on until the next start." : "."));
+            return;
+        }
+        if (changingRules)
+        {
+            e.Cancel = true;
+            Log("Asked to close while changing firewall rules: staying open. Close again in a moment.");
+            return;
+        }
+        if (blocked.Count == 0 || !autoUnblockCheck.Checked)
+        {
+            Log("Closing" + (blocked.Count > 0 ? " with " + Plural(blocked.Count, "block") + " still on (auto-unblock is off)." : "."));
+            return;
+        }
+
+        DialogResult answer = Ask("Blocks are still active, and auto-unblock only works while this window is open.\n\nRemove the blocks before closing?",
+                                  MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+        if (answer == DialogResult.No)
+        {
+            Log("Closing with " + Plural(blocked.Count, "block") + " still on.");
+            return;
+        }
+
+        e.Cancel = true;
+        if (answer == DialogResult.Yes)
+        {
+            await UnblockAllAsync("closing the app");
+            if (blocked.Count == 0)
+            {
+                Log("Closing.");
+                closeConfirmed = true;
+                Close();
+            }
+            else
+            {
+                Log("Staying open because the blocks couldn't all be removed.");
+            }
+        }
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        Log("Closed.");
+        pingTimer.Stop();
+        gameTimer.Stop();
+        blockEuropeButton.Click -= OnBlockEuropeClick;
+        applyButton.Click -= OnApplyClick;
+        blockAllButton.Click -= OnBlockAllClick;
+        unblockAllButton.Click -= OnUnblockAllClick;
+        refreshPingButton.Click -= OnRefreshPingClick;
+        reloadButton.Click -= OnReloadClick;
+        testButton.Click -= OnTestClick;
+        copyReportButton.Click -= OnCopyReportClick;
+        autoUnblockCheck.CheckedChanged -= OnAutoUnblockChanged;
+        list.ItemChecked -= OnItemChecked;
+        list.MouseDown -= OnListMouseDown;
+        list.MouseMove -= OnListMouseMove;
+        list.Resize -= OnListResize;
+        pingTimer.Tick -= OnPingTimerTick;
+        gameTimer.Tick -= OnGameTimerTick;
+        firewall.SetLogger(null);
+        pinger.SetLogger(null);
+        configService.Log = null;
+        SaveSettings();
+        base.OnFormClosed(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            pingTimer.Dispose();
+            gameTimer.Dispose();
+            tips.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    // ---------------------------------------------------------------- event handlers
+
+    async void OnBlockEuropeClick(object sender, EventArgs e)
+    {
+        Log("Clicked Block Europe.");
+        await BlockLocationsAsync(pop => pop.Region == RegionClassifier.Europe, RegionClassifier.Europe);
+    }
+
+    async void OnBlockAllClick(object sender, EventArgs e)
+    {
+        Log("Clicked Block all.");
+        await BlockLocationsAsync(pop => true, null);
+    }
+
+    // A left click on a region's heading blocks that whole region.
+    void OnListMouseDown(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || e.Clicks != 1 || Busy)
+            return;
+        string region = RegionHeadingAt(e.Location);
+        if (region == null)
+            return;
+        // Windows handles the click itself right after this event (it selects the region's rows), so block once
+        // it's done: applying rebuilds the list.
+        BeginInvoke(new Action<string>(BlockRegionFromHeading), region);
+    }
+
+    async void BlockRegionFromHeading(string region)
+    {
+        if (IsDisposed)
+            return;
+        Log("Clicked the " + region + " heading.");
+        await BlockLocationsAsync(pop => pop.Region == region, region);
+    }
+
+    // A hand over the headings shows they can be clicked.
+    void OnListMouseMove(object sender, MouseEventArgs e)
+    {
+        Cursor cursor = RegionHeadingAt(e.Location) != null ? Cursors.Hand : Cursors.Default;
+        if (list.Cursor != cursor)
+            list.Cursor = cursor;
+    }
+
+    string RegionHeadingAt(Point point)
+    {
+        if (list.Items.Count == 0 || list.HitTest(point).Item != null)
+            return null;
+        var rows = new List<RegionHeadings.Row>(list.Items.Count);
+        foreach (ListViewItem item in list.Items)
+        {
+            Rectangle bounds = item.Bounds;
+            rows.Add(new RegionHeadings.Row(item.Group?.Name, bounds.Top, bounds.Bottom));
+        }
+        return RegionHeadings.GroupAt(rows, point.Y);
+    }
+
+    async void OnApplyClick(object sender, EventArgs e)
+    {
+        Log("Clicked Apply ticks.");
+        await ApplyAsync();
+    }
+
+    async void OnUnblockAllClick(object sender, EventArgs e)
+    {
+        Log("Clicked Unblock all.");
+        await UnblockAllAsync(null);
+    }
+
+    async void OnReloadClick(object sender, EventArgs e)
+    {
+        Log("Clicked Reload list.");
+        await ReloadAsync();
+    }
+
+    async void OnTestClick(object sender, EventArgs e)
+    {
+        Log("Clicked Test this PC.");
+        await RunSelfTestAsync();
+    }
+
+    async void OnCopyReportClick(object sender, EventArgs e)
+    {
+        Log("Clicked Copy report.");
+        string report;
+        try
+        {
+            report = BuildReport();
+            // Retries cover another program holding the clipboard for a moment.
+            Clipboard.SetDataObject(report, true, 5, 100);
+        }
+        catch (Exception ex)
+        {
+            ShowError("Couldn't copy the report", ex.Message);
+            return;
+        }
+        Log("Report copied to the clipboard (" + report.Length + " characters).");
+        int click = ++copyClicks;
+        copyReportButton.Text = "Copied ✓";
+        await Task.Delay(2000);
+        if (!IsDisposed && click == copyClicks)
+            copyReportButton.Text = "Copy report";
+    }
+
+    async void OnRefreshPingClick(object sender, EventArgs e)
+    {
+        Log("Clicked Refresh ping.");
+        logNextPing = true;
+        InvalidatePings();
+        await RefreshPingsAsync();
+    }
+
+    async void OnPingTimerTick(object sender, EventArgs e)
+    {
+        if (Busy || WindowState == FormWindowState.Minimized || firewallGate.CurrentCount == 0)
+            return;
+        await RefreshFirewallAsync(rebuildList: false);
+        await RefreshPingsAsync();
+    }
+
+    async void OnGameTimerTick(object sender, EventArgs e) => await PollGameAsync();
+
+    void OnItemChecked(object sender, ItemCheckedEventArgs e)
+    {
+        // Only the user's own ticks count: not ticks the app sets itself, and not the ones Windows replays while
+        // it rebuilds the list's window, when only some rows are back (that's what crashed 1.4.0).
+        if (suppressCheckEvents || updatingRows || list.RebuildingWindow)
+            return;
+        if (e.Item?.Tag is RelayPop pop)
+            Log((e.Item.Checked ? "Ticked " : "Unticked ") + PopName(pop.Code) + ".");
+        UpdateRows();
+    }
+
+    void OnListResize(object sender, EventArgs e) => FitStatusColumn();
+
+    void OnAutoUnblockChanged(object sender, EventArgs e)
+    {
+        settings.AutoUnblock = autoUnblockCheck.Checked;
+        SaveSettings();
+        gameClosedPolls = 0;
+        Log(autoUnblockCheck.Checked ? "Auto-unblock is on." : "Auto-unblock is off: blocks stay until you remove them.");
+    }
+
+    // ---------------------------------------------------------------- operations
+
+    async Task ReloadAsync()
+    {
+        if (Busy)
+            return;
+        SetBusy(true);
+        sourceLabel.Text = "Loading Valve's relay list…";
+        try
+        {
+            SdrConfig loaded = await Task.Run(() => configService.Load());
+            if (IsDisposed)
+                return;   // the window was closed while downloading
+            config = loaded;
+            sourceLabel.Text = DescribeSource(config);
+            logNextPing = true;
+            List<RelayPop> placed = config.Pops.Where(p => p.PlacedByCoordinates).ToList();
+            if (placed.Count > 0)
+            {
+                Log("Grouped by map position because the name wasn't recognised: "
+                    + string.Join(", ", placed.Select(p => p.Desc + " → " + p.Region)) + ".");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed)
+                return;
+            if (config == null)
+                sourceLabel.Text = "Valve's relay list isn't available. Click Reload list to try again.";
+            Log(ex.Message);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+        await RefreshFirewallAsync(rebuildList: true);
+        InvalidatePings();
+        await RefreshPingsAsync();
+    }
+
+    // afterOwnChange: this app just changed rules and already logged each change, so differences aren't
+    // reported as changes made outside the app.
+    async Task RefreshFirewallAsync(bool rebuildList, bool afterOwnChange = false)
+    {
+        HashSet<string> codes = ProbeCodes();
+        FirewallSnapshot snapshot;
+        try
+        {
+            snapshot = await WithFirewall(() =>
+            {
+                FirewallStatus status = firewall.GetStatus();
+                return new FirewallSnapshot { Status = status, Rules = status.Available ? firewall.GetRules(codes) : NewCodeMap() };
+            });
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed)
+                return;
+            string error = "Couldn't read Windows Firewall: " + Com.Describe(ex);
+            firewallLabel.Text = error;
+            firewallLabel.ForeColor = BadColor;
+            if (error != lastFirewallError)
+                Log(error);
+            lastFirewallError = error;
+            if (rebuildList)
+                RebuildList();
+            return;
+        }
+        if (IsDisposed)
+            return;
+
+        if (lastFirewallError != null)
+            Log("Windows Firewall can be read again.");
+        lastFirewallError = null;
+        firewallStatus = snapshot.Status;
+        blocked = snapshot.Rules;
+        firewallLabel.Text = firewallStatus.Summary;
+        firewallLabel.ForeColor = firewallStatus.Enforcing ? GoodColor : BadColor;
+        LogFirewallChanges(afterOwnChange);
+
+        int knownBefore = settings.KnownCodes.Count;
+        settings.KnownCodes.UnionWith(blocked.Keys);
+        if (settings.KnownCodes.Count != knownBefore)
+            SaveSettings();
+
+        bool ruleWithoutRow = blocked.Keys.Any(code => !pops.Any(p => string.Equals(p.Code, code, StringComparison.OrdinalIgnoreCase)));
+        if (rebuildList)
+            RebuildList();
+        else if (ruleWithoutRow || GroupTitlesOutOfDate())
+            RebuildList(keepTicks: true);
+        else
+            UpdateRows();
+    }
+
+    // The firewall's state when it changes, and this app's rules on the first read and whenever something
+    // outside the app changes them (a rule deleted by hand, another program).
+    void LogFirewallChanges(bool afterOwnChange)
+    {
+        if (firewallStatus.Summary != loggedFirewall)
+        {
+            Log(LogText.OneLine(firewallStatus.Summary));
+            loggedFirewall = firewallStatus.Summary;
+        }
+
+        var now = new HashSet<string>(blocked.Keys, StringComparer.OrdinalIgnoreCase);
+        if (loggedRules == null)
+        {
+            Log(now.Count == 0
+                ? "No blocks from this app are on."
+                : Plural(now.Count, "block") + " already on: " + LogText.CodeList(now.OrderBy(c => c, StringComparer.Ordinal)) + ".");
+        }
+        else if (!afterOwnChange)
+        {
+            string changes = LogText.RuleChanges(loggedRules, now);
+            if (changes != null)
+                Log("This app's firewall rules were changed outside the app: " + changes + ".");
+        }
+        loggedRules = now;
+    }
+
+    // Ticks every current location that `which` picks and applies at once: Block Europe, a click on a region's
+    // heading, and Block all. region names the region in messages; null means every location.
+    async Task BlockLocationsAsync(Func<RelayPop, bool> which, string region)
+    {
+        if (Busy)
+            return;
+        List<ListViewItem> rows = list.Items.Cast<ListViewItem>()
+            .Where(item => item.Tag is RelayPop pop && !pop.IsStale && which(pop))
+            .ToList();
+        if (rows.Count == 0)
+        {
+            Log(region != null ? "Valve's relay list has no locations in " + region + "." : "Valve's relay list isn't loaded yet.");
+            return;
+        }
+
+        var wanted = new HashSet<string>(
+            list.Items.Cast<ListViewItem>().Where(item => item.Checked).Select(item => ((RelayPop)item.Tag).Code),
+            StringComparer.OrdinalIgnoreCase);
+        wanted.UnionWith(rows.Select(item => ((RelayPop)item.Tag).Code));
+        BlockPlan preview = BlockPlanner.Plan(pops, wanted, blocked);
+        if (preview.Count == 0)
+        {
+            Log(region != null ? "All of " + region + " is already blocked." : "Every location is already blocked.");
+            return;
+        }
+
+        // Ask about a running game before ticking anything, so "No" leaves the list exactly as it was.
+        if (preview.ToAdd.Count + preview.ToUpdate.Count > 0 && !ConfirmBlockingWhileGameRuns())
+        {
+            Log("Blocking cancelled while Deadlock is running.");
+            return;
+        }
+
+        Log(region != null ? "Blocking all of " + region + "." : "Blocking every location.");
+        suppressCheckEvents = true;
+        try
+        {
+            foreach (ListViewItem item in rows)
+                item.Checked = true;
+        }
+        finally
+        {
+            suppressCheckEvents = false;
+        }
+        await ApplyAsync(gameWarningShown: true);
+    }
+
+    async Task ApplyAsync(bool gameWarningShown = false)
+    {
+        if (Busy)
+            return;
+        List<string> wanted = list.Items.Cast<ListViewItem>()
+            .Where(item => item.Checked)
+            .Select(item => ((RelayPop)item.Tag).Code)
+            .ToList();
+        BlockPlan plan = BlockPlanner.Plan(pops, wanted, blocked);
+        if (plan.Count == 0)
+        {
+            Log("Nothing to change: the firewall already matches the ticks.");
+            UpdateRows();
+            return;
+        }
+        bool addsBlocks = plan.ToAdd.Count + plan.ToUpdate.Count > 0;
+        if (addsBlocks && !gameWarningShown && !ConfirmBlockingWhileGameRuns())
+        {
+            Log("Blocking cancelled while Deadlock is running. The ticks are kept: Apply them from the main menu or after the match.");
+            return;
+        }
+        if (addsBlocks && !ConfirmFirewallUsable())
+            return;
+
+        Dictionary<string, string> removeNames = plan.ToRemove.ToDictionary(code => code, PopName, StringComparer.OrdinalIgnoreCase);
+        Log("Applying: " + LogText.PlanSummary(plan) + ".");
+        Stopwatch timer = Stopwatch.StartNew();
+        SetBusy(true);
+        changingRules = true;
+        try
+        {
+            await WithFirewall(() => ExecutePlan(plan, removeNames));
+            Log("Applied in " + timer.ElapsedMilliseconds + " ms.");
+        }
+        catch (Exception ex)
+        {
+            ShowError("Couldn't change the firewall rules", "Applying stopped partway: " + Com.Describe(ex));
+        }
+        finally
+        {
+            changingRules = false;
+            SetBusy(false);
+        }
+
+        // Blocks added while Deadlock is closed are meant for the next game. Without this, a game that closed
+        // a few seconds earlier would still trigger auto-unblock and take the new blocks straight back off.
+        if (addsBlocks && !IsGameRunning())
+        {
+            gameSeenRunning = false;
+            gameClosedPolls = 0;
+        }
+
+        foreach (RelayPop pop in plan.ToAdd)
+            settings.KnownCodes.Add(pop.Code);
+        SaveSettings();
+        logNextPing = true;
+        InvalidatePings();
+        await RefreshFirewallAsync(rebuildList: false, afterOwnChange: true);
+        await RefreshPingsAsync();
+    }
+
+    // Runs on the firewall worker thread.
+    int ExecutePlan(BlockPlan plan, Dictionary<string, string> removeNames)
+    {
+        foreach (string code in plan.ToRemove)
+        {
+            firewall.RemovePopRule(code);
+            Log("Unblocked " + removeNames[code] + ".");
+        }
+        foreach (RelayPop pop in plan.ToUpdate)
+        {
+            firewall.AddPopRule(pop);
+            Log("Updated " + pop.Desc + " (" + pop.Code + ") to Valve's current relays.");
+        }
+        foreach (RelayPop pop in plan.ToAdd)
+        {
+            firewall.AddPopRule(pop);
+            Log("Blocked " + pop.Desc + " (" + pop.Code + "), " + (pop.Relays.Count == 1 ? "1 relay address" : pop.Relays.Count + " relay addresses") + ".");
+        }
+        return plan.Count;
+    }
+
+    // Only blocked by another rule change, not by the relay list loading, so auto-unblock and
+    // the close prompt still work while a download is slow.
+    async Task UnblockAllAsync(string reason)
+    {
+        if (changingRules)
+            return;
+        HashSet<string> codes = ProbeCodes();
+        SetBusy(true);
+        changingRules = true;
+        try
+        {
+            int removed = await WithFirewall(() =>
+            {
+                Dictionary<string, HashSet<string>> current = firewall.GetRules(codes);
+                foreach (string code in current.Keys)
+                    firewall.RemovePopRule(code);
+                return current.Count;
+            });
+            Log(removed == 0 ? "There were no blocks to remove." : "Removed " + Plural(removed, "block") + (reason == null ? "." : " (" + reason + ")."));
+        }
+        catch (Exception ex)
+        {
+            ShowError("Couldn't remove the blocks", "Unblocking stopped partway: " + Com.Describe(ex));
+        }
+        finally
+        {
+            changingRules = false;
+            SetBusy(false);
+        }
+        logNextPing = true;
+        InvalidatePings();
+        await RefreshFirewallAsync(rebuildList: true, afterOwnChange: true);
+        await RefreshPingsAsync();
+    }
+
+    async Task RefreshPingsAsync()
+    {
+        if (pops.Count == 0)
+            return;
+        if (pinging)
+        {
+            pingAgain = true;   // the round in flight started before a change; run another one after it
+            return;
+        }
+
+        pinging = true;
+        try
+        {
+            do
+            {
+                pingAgain = false;
+                int generation = pingGeneration;
+                Dictionary<string, int> result = await pinger.PingAsync(pops.ToList());
+                if (IsDisposed)
+                    return;
+                if (generation == pingGeneration)
+                {
+                    pings = result;
+                    UpdateRows();
+                    LogPingRound();
+                }
+                else
+                {
+                    pingAgain = true;   // blocks changed while pinging; these results are stale
+                }
+            }
+            while (pingAgain);
+        }
+        catch (Exception ex)
+        {
+            Log("Pinging failed: " + ex.Message);
+        }
+        finally
+        {
+            pinging = false;
+        }
+    }
+
+    // A ping round is logged when it was asked for (startup, Refresh ping, after a change) or when the set of
+    // silent or still-answering-while-blocked locations changes, so steady rounds every 15 s don't fill the log.
+    void LogPingRound()
+    {
+        string state = LogText.PingState(pings, blocked.Keys);
+        if (!logNextPing && state == loggedPingState)
+            return;
+        Log("Ping: " + LogText.PingSummary(pops, pings, blocked.Keys));
+        loggedPingState = state;
+        logNextPing = false;
+    }
+
+    void InvalidatePings()
+    {
+        pingGeneration++;
+        pings = NewPingMap();
+        UpdateRows();
+    }
+
+    // Auto-unblock: once deadlock.exe has been seen running, blocks come off a few seconds after it exits.
+    async Task PollGameAsync()
+    {
+        bool running = IsGameRunning();
+        bool armed = autoUnblockCheck.Checked && blocked.Count > 0;
+        if (running != loggedGameRunning)
+        {
+            if (loggedGameRunning == null)
+                Log(running ? "Deadlock is running." : "Deadlock isn't running.");
+            else if (running)
+                Log("Deadlock started.");
+            else
+                Log(armed && gameSeenRunning ? "Deadlock closed. Auto-unblock removes the blocks in a few seconds." : "Deadlock closed.");
+            loggedGameRunning = running;
+        }
+
+        if (running)
+        {
+            gameSeenRunning = true;
+            gameClosedPolls = 0;
+        }
+        else if (!armed)
+        {
+            gameSeenRunning = false;
+            gameClosedPolls = 0;
+        }
+
+        string text = "Deadlock: " + (running ? "running" : "not running");
+        if (armed)
+            text += gameSeenRunning ? "  ·  blocks come off when it closes" : "  ·  blocks come off after you play and close it";
+        gameLabel.Text = text;
+
+        if (!armed || running || !gameSeenRunning)
+            return;
+        gameClosedPolls++;
+        if (gameClosedPolls < ClosedPollsBeforeUnblock || changingRules)
+            return;
+
+        gameSeenRunning = false;
+        gameClosedPolls = 0;
+        Log("Auto-unblock is removing the blocks now.");
+        await UnblockAllAsync("auto-unblock");
+    }
+
+    // ---------------------------------------------------------------- Test this PC
+
+    // Blocks one far-away relay for a few seconds to check that Windows takes, lists and enforces the rule,
+    // then removes it. Nothing else in the firewall is touched.
+    async Task RunSelfTestAsync()
+    {
+        if (Busy)
+            return;
+        if (pops.Count == 0)
+        {
+            ShowInfo("Test this PC", "Valve's relay list isn't loaded yet. Click Reload list first.");
+            return;
+        }
+        if (firewallStatus != null && !firewallStatus.Available)
+        {
+            ShowError("Windows Firewall isn't available", firewallStatus.Summary);
+            return;
+        }
+        if (IsGameRunning())
+        {
+            ShowInfo("Test this PC", "Close Deadlock first. The test briefly blocks one relay, which could disturb a match.");
+            return;
+        }
+
+        var notes = new SelfTestNotes();
+        RelayPop target = null;
+        SetBusy(true);
+        changingRules = true;
+        testButton.Text = "Testing…";
+        try
+        {
+            Log("Test this PC: looking for a far-away relay that answers ping…");
+            List<RelayPop> open = pops.Where(p => !p.IsStale && !blocked.ContainsKey(p.Code)).ToList();
+            Dictionary<string, int> before = open.Count > 0 ? await pinger.PingAsync(open) : NewPingMap();
+            List<RelayPop> candidates = SelfTest.PickTargets(open, blocked, before);
+            target = candidates.FirstOrDefault() ?? open.FirstOrDefault(p => p.Relays.Any(ip => ip.IndexOf(':') < 0));
+            if (target == null)
+                notes.Skip("Every location is blocked, so there's nothing to test with. Unblock one and try again.");
+            else
+                await TestRuleAsync(target, candidates.Count > 0, notes);
+        }
+        catch (Exception ex)
+        {
+            notes.Fail("The test stopped: " + Com.Describe(ex), null);
+        }
+        finally
+        {
+            changingRules = false;
+            SetBusy(false);
+            if (!IsDisposed)
+                testButton.Text = "Test this PC";
+        }
+        if (IsDisposed)
+            return;
+
+        lastSelfTest = notes.Verdict + " at " + DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture)
+                       + (target != null ? " (using " + target.Desc + ")" : "");
+        foreach (string line in notes.Lines)
+            Log("Test: " + line);
+        Log("Test " + notes.Verdict + "." + (notes.Failed && notes.Advice != null ? " " + LogText.OneLine(notes.Advice) : ""));
+        MessageBox.Show(this, notes.Message(), AppInfo.Name + ": test " + notes.Verdict, MessageBoxButtons.OK,
+            notes.Failed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+
+        logNextPing = true;
+        InvalidatePings();
+        await RefreshFirewallAsync(rebuildList: false, afterOwnChange: true);
+        await RefreshPingsAsync();
+    }
+
+    // Add the rule, read it back, check the relay goes quiet, remove the rule, check the relay answers again.
+    async Task TestRuleAsync(RelayPop target, bool pingWorks, SelfTestNotes notes)
+    {
+        RelayPop rule = SelfTest.RuleFor(target);
+        bool added = false;
+        bool quietWithRule = false;
+        string removalProblem = null;
+        try
+        {
+            try
+            {
+                await WithFirewall(() => { firewall.AddPopRule(rule); return true; });
+                added = true;
+            }
+            catch (Exception ex)
+            {
+                notes.Fail("Couldn't add a firewall rule: " + Com.Describe(ex),
+                    "Windows refused the change. Check that the app runs as administrator and that no other security program manages Windows Firewall.");
+                return;
+            }
+            notes.Pass("Added a test rule that blocks " + target.Desc + ".");
+
+            Dictionary<string, HashSet<string>> rules = await WithFirewall(() => firewall.GetRules(new[] { SelfTest.RuleCode }));
+            if (rules.TryGetValue(SelfTest.RuleCode, out HashSet<string> listed) && IpList.SameSet(listed, rule.Relays))
+                notes.Pass("Windows lists the rule with the right addresses.");
+            else
+                notes.Fail("Windows doesn't list the rule as expected, so statuses in this app may be wrong.",
+                    "Click Copy report and send the report, so the cause can be found.");
+
+            if (!pingWorks)
+            {
+                notes.Skip("Couldn't check that Windows enforces the rule: no relay answers ping on this network.");
+            }
+            else if (await SettleThenAnswersPingAsync(target))
+            {
+                notes.Fail(target.Desc + " still answers ping, so Windows isn't enforcing the rule.", EnforcementAdvice());
+            }
+            else
+            {
+                quietWithRule = true;
+                notes.Pass("Windows enforces it: " + target.Desc + " stopped answering ping.");
+            }
+        }
+        catch (Exception ex)
+        {
+            notes.Fail("The test stopped: " + Com.Describe(ex), null);
+        }
+        finally
+        {
+            // Always take the test rule back out, whatever happened above (even a half-made rule).
+            removalProblem = await RemoveTestRuleAsync();
+            if (removalProblem != null)
+                notes.Fail(removalProblem, "Click Unblock all, or delete \"" + AppInfo.RulePrefix + SelfTest.RuleCode
+                                           + "\" under Outbound Rules in Windows Defender Firewall.");
+            else if (added)
+                notes.Pass("Removed the test rule.");
+        }
+
+        // Answering again once the rule is gone shows the silence came from the rule, not from a network hiccup.
+        if (quietWithRule && removalProblem == null)
+        {
+            if (await AnswersPingAsync(target, tries: 3))
+                notes.Pass(target.Desc + " answers ping again.");
+            else
+                notes.Skip(target.Desc + " didn't answer again after the rule came off, so a network hiccup can't be ruled out. Run the test again.");
+        }
+    }
+
+    // Null when the test rule is gone; otherwise a line saying what went wrong.
+    async Task<string> RemoveTestRuleAsync()
+    {
+        try
+        {
+            await WithFirewall(() => { firewall.RemovePopRule(SelfTest.RuleCode); return true; });
+            Dictionary<string, HashSet<string>> left = await WithFirewall(() => firewall.GetRules(new[] { SelfTest.RuleCode }));
+            return left.ContainsKey(SelfTest.RuleCode) ? "The test rule is still there after removing it." : null;
+        }
+        catch (Exception ex)
+        {
+            return "Couldn't remove the test rule: " + Com.Describe(ex);
+        }
+    }
+
+    // Waits a second first, in case Windows takes a moment to apply a new rule, so a ping sent just before
+    // the rule took effect can't be mistaken for a rule that's ignored.
+    async Task<bool> SettleThenAnswersPingAsync(RelayPop target)
+    {
+        await Task.Delay(1000);
+        return await AnswersPingAsync(target, tries: 2);
+    }
+
+    // Up to `tries` rounds, a second apart; true as soon as any of the location's relays replies.
+    async Task<bool> AnswersPingAsync(RelayPop pop, int tries)
+    {
+        for (int attempt = 0; attempt < tries; attempt++)
+        {
+            if (attempt > 0)
+                await Task.Delay(1000);
+            Dictionary<string, int> result = await pinger.PingAsync(new List<RelayPop> { pop });
+            if (result.TryGetValue(pop.Code, out int ms) && ms >= 0)
+                return true;
+        }
+        return false;
+    }
+
+    string EnforcementAdvice()
+    {
+        if (firewallStatus != null && !firewallStatus.Enforcing)
+            return firewallStatus.Summary;
+        return "Windows kept the rule, but something on this PC lets traffic past it. Possible causes: another firewall or "
+               + "security suite that filters traffic itself, or a VPN or network tool with its own filter driver. "
+               + "Turn it off, run the test again, and if it passes, that was the cause.";
+    }
+
+    // ---------------------------------------------------------------- Copy report
+
+    string BuildReport()
+    {
+        bool anyRelayAnswers = pings.Values.Any(ms => ms >= 0);
+        var data = new ReportData
+        {
+            AppVersion = AppInfo.Version,
+            LocalTime = DateTimeOffset.Now,
+            System = SafeDescribeSystem(),
+            Firewall = firewallLabel.Text,
+            RelayList = sourceLabel.Text,
+            Game = gameLabel.Text.Replace("Deadlock: ", "") + "  ·  auto-unblock " + (autoUnblockCheck.Checked ? "on" : "off"),
+            SelfTest = lastSelfTest
+        };
+
+        foreach (ListViewItem item in list.Items)
+        {
+            var pop = (RelayPop)item.Tag;
+            RowState state = DescribeRow(pop, item.Checked, anyRelayAnswers);
+            string line = pop.Code + "  " + pop.Desc + ": " + state.Status + " (ping " + state.Ping + ")";
+            if (blocked.ContainsKey(pop.Code))
+                data.Blocks.Add(line);
+            else if (state.Pending)
+                data.Waiting.Add(line);
+            if (state.Pending)
+                data.Pending++;
+        }
+
+        // Best reply per region; "no reply" when every location there was pinged and none answered.
+        foreach (string region in RegionClassifier.Order)
+        {
+            List<RelayPop> inRegion = pops.Where(p => p.Region == region && !p.IsStale && pings.ContainsKey(p.Code)).ToList();
+            if (inRegion.Count == 0)
+                continue;
+            RelayPop best = inRegion.Where(p => pings[p.Code] >= 0).OrderBy(p => pings[p.Code]).FirstOrDefault();
+            data.BestPingByRegion.Add(best == null ? region + " no reply" : region + " " + pings[best.Code] + " ms (" + best.Code + ")");
+        }
+
+        data.RecentLog.AddRange(recentLog);
+        return DiagnosticsReport.Build(data, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+    }
+
+    static string SafeDescribeSystem()
+    {
+        try { return PlatformServices.DescribeSystem(); }
+        catch (Exception) { return "unknown"; }
+    }
+
+    async Task<T> WithFirewall<T>(Func<T> work)
+    {
+        await firewallGate.WaitAsync();
+        try
+        {
+            return await Sta.Run(work);
+        }
+        finally
+        {
+            firewallGate.Release();
+        }
+    }
+
+    // ---------------------------------------------------------------- list
+
+    // Fills the list from scratch. Group titles are only ever set here, on new groups: on .NET Framework,
+    // changing a ListViewGroup.Header that's already in the list makes the ListView destroy and re-create its
+    // window, and the rows it re-ticks meanwhile fire ItemChecked into a half-built list. When the counts in
+    // the titles change, the list is rebuilt instead. keepTicks keeps unapplied ticks and the scroll position;
+    // without it, the ticks match the firewall.
+    void RebuildList(bool keepTicks = false)
+    {
+        Dictionary<string, bool> ticks = null;
+        string topCode = null;
+        if (keepTicks)
+        {
+            ticks = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (ListViewItem item in list.Items)
+            {
+                if (item.Tag is RelayPop row)
+                    ticks[row.Code] = item.Checked;
+            }
+            try { topCode = (list.TopItem?.Tag as RelayPop)?.Code; }
+            catch (Exception) { /* scroll position is a nicety */ }
+        }
+
+        var all = new List<RelayPop>();
+        if (config != null)
+            all.AddRange(config.Pops);
+
+        // Rules for locations Valve no longer lists still show up, so they can be removed.
+        var listed = new HashSet<string>(all.Select(p => p.Code), StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, HashSet<string>> rule in blocked)
+        {
+            if (!listed.Contains(rule.Key))
+            {
+                string desc = string.Equals(rule.Key, SelfTest.RuleCode, StringComparison.OrdinalIgnoreCase)
+                    ? "Leftover rule from Test this PC"
+                    : config == null
+                        ? "Rule for " + rule.Key.ToUpperInvariant() + " (Valve's list isn't loaded)"
+                        : "Old rule for " + rule.Key.ToUpperInvariant() + " (no longer in Valve's list)";
+                all.Add(new RelayPop(rule.Key, desc, RegionClassifier.Other, rule.Value.ToList(), isStale: true));
+            }
+        }
+        pops = RegionClassifier.Sort(all);
+
+        suppressCheckEvents = true;
+        list.BeginUpdate();
+        try
+        {
+            list.Items.Clear();
+            list.Groups.Clear();
+            var groups = new Dictionary<string, ListViewGroup>();
+            foreach (string region in RegionClassifier.Order)
+            {
+                if (!pops.Any(p => p.Region == region))
+                    continue;
+                var group = new ListViewGroup(region, GroupTitle(region));
+                list.Groups.Add(group);
+                groups[region] = group;
+            }
+
+            foreach (RelayPop pop in pops)
+            {
+                string location = pop.PlacedByCoordinates ? pop.Desc + "  (by map position)" : pop.Desc;
+                var item = new ListViewItem(location, groups[pop.Region]) { Tag = pop, UseItemStyleForSubItems = false };
+                if (pop.PlacedByCoordinates)
+                {
+                    item.ToolTipText = "Valve's name for this location wasn't recognised, so it's grouped by its map position. "
+                                       + "Untick it if it's in the wrong group.";
+                }
+                item.SubItems.Add(pop.Code);
+                item.SubItems.Add(pop.Relays.Count.ToString(CultureInfo.InvariantCulture));
+                item.SubItems.Add("…");
+                item.SubItems.Add("");
+                item.Checked = ticks != null && ticks.TryGetValue(pop.Code, out bool ticked) ? ticked : blocked.ContainsKey(pop.Code);
+                list.Items.Add(item);
+            }
+        }
+        finally
+        {
+            list.EndUpdate();
+            suppressCheckEvents = false;
+        }
+
+        if (topCode != null)
+        {
+            ListViewItem top = list.Items.Cast<ListViewItem>().FirstOrDefault(item => ((RelayPop)item.Tag).Code == topCode);
+            try
+            {
+                if (top != null)
+                    list.TopItem = top;
+            }
+            catch (Exception)
+            {
+                // scroll position is a nicety
+            }
+        }
+        UpdateRows();
+        FitStatusColumn();
+    }
+
+    // "Europe  ·  13 locations  ·  13 blocked"
+    string GroupTitle(string region)
+    {
+        int locations = 0;
+        int blockedHere = 0;
+        foreach (RelayPop pop in pops)
+        {
+            if (pop.Region != region)
+                continue;
+            locations++;
+            if (blocked.ContainsKey(pop.Code))
+                blockedHere++;
+        }
+        return region + "  ·  " + Plural(locations, "location") + (blockedHere > 0 ? "  ·  " + blockedHere + " blocked" : "");
+    }
+
+    bool GroupTitlesOutOfDate() => list.Groups.Cast<ListViewGroup>().Any(group => group.Header != GroupTitle(group.Name));
+
+    // Ping, status and pending count for every row, plus which buttons are usable. Changes only cell text and
+    // colours; group titles are left to RebuildList.
+    void UpdateRows()
+    {
+        if (list == null || IsDisposed || updatingRows)
+            return;
+        updatingRows = true;
+        try
+        {
+            UpdateRowsCore();
+        }
+        finally
+        {
+            updatingRows = false;
+        }
+    }
+
+    void UpdateRowsCore()
+    {
+        bool anyRelayAnswers = pings.Values.Any(ms => ms >= 0);
+        int pending = 0;
+
+        list.BeginUpdate();
+        try
+        {
+            foreach (ListViewItem item in list.Items)
+            {
+                if (!(item?.Tag is RelayPop pop))
+                    continue;
+                RowState state = DescribeRow(pop, item.Checked, anyRelayAnswers);
+                SetCell(item, 3, state.Ping, SystemColors.WindowText);
+                SetCell(item, 4, state.Status, state.Color);
+                if (state.Pending)
+                    pending++;
+            }
+        }
+        finally
+        {
+            list.EndUpdate();
+        }
+
+        pendingLabel.Text = pending == 0 ? "No pending changes" : Plural(pending, "change") + " not applied yet";
+        pendingLabel.ForeColor = pending == 0 ? SystemColors.GrayText : PendingColor;
+        applyButton.Enabled = !Busy && pending > 0;
+        unblockAllButton.Enabled = !Busy && blocked.Count > 0;
+        blockAllButton.Enabled = !Busy && pops.Any(p => !p.IsStale);
+        blockEuropeButton.Enabled = !Busy && pops.Any(p => p.Region == RegionClassifier.Europe);
+        refreshPingButton.Enabled = !Busy && pops.Count > 0;
+        reloadButton.Enabled = !Busy;
+        testButton.Enabled = !Busy && pops.Count > 0;
+    }
+
+    sealed class RowState
+    {
+        public string Status;
+        public Color Color;
+        public string Ping;
+        public bool Pending;   // differs from the firewall until Apply
+    }
+
+    // One row's ping and status text. Used by the list and by Copy report, so both always agree.
+    RowState DescribeRow(RelayPop pop, bool ticked, bool anyRelayAnswers)
+    {
+        bool hasRule = blocked.ContainsKey(pop.Code);
+        bool havePing = pings.TryGetValue(pop.Code, out int ms);
+        var state = new RowState { Ping = !havePing ? "…" : ms >= 0 ? ms + " ms" : hasRule ? "blocked" : "no reply" };
+
+        if (hasRule && !ticked) { state.Status = "Unblocks when you Apply"; state.Color = PendingColor; state.Pending = true; }
+        else if (!hasRule && pop.IsStale) { state.Status = "Old rule removed"; state.Color = SystemColors.GrayText; }
+        else if (!hasRule && ticked) { state.Status = "Blocks when you Apply"; state.Color = PendingColor; state.Pending = true; }
+        else if (hasRule && BlockPlanner.IsOutdated(pop, blocked)) { state.Status = "Relays changed · Apply to update"; state.Color = PendingColor; state.Pending = true; }
+        else if (hasRule && !havePing) { state.Status = "Blocked · checking…"; state.Color = GoodColor; }
+        else if (hasRule && ms >= 0) { state.Status = "Not working: still answers ping"; state.Color = BadColor; }
+        else if (hasRule && !anyRelayAnswers) { state.Status = "Blocked (ping can't confirm)"; state.Color = GoodColor; }
+        else if (hasRule) { state.Status = "Blocked ✓"; state.Color = GoodColor; }
+        else { state.Status = "Open"; state.Color = SystemColors.GrayText; }
+        return state;
+    }
+
+    static void SetCell(ListViewItem item, int index, string text, Color color)
+    {
+        ListViewItem.ListViewSubItem cell = item.SubItems[index];
+        if (cell.Text != text)
+            cell.Text = text;
+        if (cell.ForeColor != color)
+            cell.ForeColor = color;
+    }
+
+    // WinForms auto-scaling doesn't resize ListView columns, so do it here on high-DPI screens.
+    void ScaleColumnsForDpi()
+    {
+        float dpi;
+        using (Graphics graphics = CreateGraphics())
+            dpi = graphics.DpiX;
+        if (dpi <= 96f)
+            return;
+        foreach (ColumnHeader column in list.Columns)
+            column.Width = (int)Math.Round(column.Width * dpi / 96f);
+        FitStatusColumn();
+    }
+
+    void FitStatusColumn()
+    {
+        if (list.Columns.Count < 5)
+            return;
+        int used = 0;
+        for (int i = 0; i < 4; i++)
+            used += list.Columns[i].Width;
+        // Leave room for the vertical scrollbar even before it appears, so no horizontal one shows up.
+        int width = list.ClientSize.Width - used - SystemInformation.VerticalScrollBarWidth - 4;
+        if (width > 160)
+            list.Columns[4].Width = width;
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    HashSet<string> ProbeCodes()
+    {
+        var codes = new HashSet<string>(settings.KnownCodes, StringComparer.OrdinalIgnoreCase);
+        codes.UnionWith(blocked.Keys);
+        if (config != null)
+            codes.UnionWith(config.Pops.Select(p => p.Code));
+        codes.Add(SelfTest.RuleCode);
+        return codes;
+    }
+
+    // Windows re-checks open connections whenever firewall rules change, so a new block on a relay a match
+    // is using drops that match. Asked only when blocks would be added while deadlock.exe is running.
+    bool ConfirmBlockingWhileGameRuns()
+    {
+        if (!IsGameRunning())
+            return true;
+
+        return Ask("Deadlock is running.\n\n"
+                   + "If you're in a match or searching for one, blocking now can drop you, because Windows re-checks open "
+                   + "connections when firewall rules change. That could count as leaving the match.\n\n"
+                   + "From the main menu it's normally fine. Block now?",
+                   MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+    }
+
+    // Blocks outlive the app (a crash, a restart, or "No" on the close question). With auto-unblock on they're
+    // meant to be temporary, so offer to clear them. If Deadlock is already running they're likely in use.
+    async Task OfferToRemoveLeftoverBlocksAsync()
+    {
+        if (blocked.Count == 0 || !autoUnblockCheck.Checked || IsDisposed)
+            return;
+        if (IsGameRunning())
+            return;
+
+        List<string> names = blocked.Keys.Select(PopLabel).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+        string summary = string.Join(", ", names.Take(4)) + (names.Count > 4 ? " and " + (names.Count - 4) + " more" : "");
+        DialogResult answer = Ask("Blocks from an earlier session are still on: " + summary + ".\n\n"
+                                  + "While they're on, Deadlock and other Valve games can't use those servers, solo games included.\n\n"
+                                  + "Remove them now? Choose No if you're about to play with them.",
+                                  MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (answer == DialogResult.Yes)
+            await UnblockAllAsync("left over from an earlier session");
+        else
+            Log("Kept " + Plural(blocked.Count, "block") + " from an earlier session. Auto-unblock removes "
+                + (blocked.Count == 1 ? "it" : "them") + " after your next game.");
+    }
+
+    string PopLabel(string code)
+    {
+        if (string.Equals(code, SelfTest.RuleCode, StringComparison.OrdinalIgnoreCase))
+            return "a leftover test rule";
+        RelayPop pop = pops.FirstOrDefault(p => string.Equals(p.Code, code, StringComparison.OrdinalIgnoreCase));
+        return pop == null || pop.IsStale ? code.ToUpperInvariant() : pop.Desc;
+    }
+
+    string PopName(string code)
+    {
+        RelayPop pop = pops.FirstOrDefault(p => string.Equals(p.Code, code, StringComparison.OrdinalIgnoreCase));
+        return pop == null || pop.IsStale ? code : pop.Desc + " (" + code + ")";
+    }
+
+    bool ConfirmFirewallUsable()
+    {
+        if (firewallStatus == null || firewallStatus.Enforcing)
+            return true;
+        if (!firewallStatus.Available)
+        {
+            ShowError("Windows Firewall isn't available", firewallStatus.Summary);
+            return false;
+        }
+        return Ask(firewallStatus.Summary + "\n\nThe rules will be saved, but they won't block anything until that's fixed. Continue?",
+                   MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
+    }
+
+    // A question that changes what happens next. The timers pause while it's open, so an auto-unblock or
+    // refresh can't change the rules underneath it and leave the answer acting on an outdated plan.
+    DialogResult Ask(string text, MessageBoxButtons buttons, MessageBoxIcon icon,
+                     MessageBoxDefaultButton defaultButton = MessageBoxDefaultButton.Button1)
+    {
+        bool pingWasOn = pingTimer.Enabled;
+        bool gameWasOn = gameTimer.Enabled;
+        pingTimer.Stop();
+        gameTimer.Stop();
+        DialogResult answer = DialogResult.None;
+        try
+        {
+            answer = MessageBox.Show(this, text, AppInfo.Name, buttons, icon, defaultButton);
+            return answer;
+        }
+        finally
+        {
+            Log("Asked \"" + LogText.OneLine(text.Split('\n')[0]) + "\": " + answer + ".");
+            if (!IsDisposed)
+            {
+                if (pingWasOn)
+                    pingTimer.Start();
+                if (gameWasOn)
+                    gameTimer.Start();
+            }
+        }
+    }
+
+    void ShowError(string title, string message)
+    {
+        Log("Error shown: " + title + ". " + LogText.OneLine(message));
+        MessageBox.Show(this, message, AppInfo.Name + ": " + title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
+    void ShowInfo(string title, string message)
+    {
+        Log("Message shown: " + title + ". " + LogText.OneLine(message));
+        MessageBox.Show(this, message, AppInfo.Name + ": " + title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    void SaveSettings()
+    {
+        if (!settings.Save(out string problem))
+            Log("Couldn't save the settings: " + problem);
+    }
+
+    // A crash, as one line in the window's log (Program writes the full details to log.txt itself).
+    internal void LogCrash(string summary) => Log(summary, toFile: false);
+
+    bool IsGameRunning()
+    {
+        try
+        {
+            return gameProbe.IsDeadlockRunning();
+        }
+        catch (Exception ex)
+        {
+            if (ex.Message != loggedGameProbeError)
+                Log("Couldn't check whether Deadlock is running: " + ex.Message);
+            loggedGameProbeError = ex.Message;
+            return false;
+        }
+    }
+
+    bool Busy => busyCount > 0;
+
+    // A counter, so an auto-unblock that runs while the relay list is loading doesn't
+    // clear the busy state the loading still needs.
+    void SetBusy(bool value)
+    {
+        busyCount = Math.Max(0, busyCount + (value ? 1 : -1));
+        if (IsDisposed)
+            return;
+        UseWaitCursor = Busy;
+        UpdateRows();
+    }
+
+    // Safe to call from any thread.
+    void Log(string message) => Log(message, toFile: true);
+
+    void Log(string message, bool toFile)
+    {
+        if (string.IsNullOrEmpty(message) || IsDisposed)
+            return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(new Action<string, bool>(Log), message, toFile); }
+            catch (InvalidOperationException) { /* window is closing */ }
+            return;
+        }
+
+        DateTime now = DateTime.Now;
+        string stamp = now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+        logBox.AppendText(stamp + "  " + message + Environment.NewLine);
+        recentLog.Add(stamp + "  " + message);
+        if (recentLog.Count > 200)
+            recentLog.RemoveRange(0, recentLog.Count - 200);
+        if (toFile)
+            FileLog.Write(now, message);
+    }
+
+    static string DescribeSource(SdrConfig c)
+    {
+        string source = c.AppId == SdrConfigService.DeadlockAppId ? "Deadlock's relay list" : "CS2's relay list (Deadlock's own wasn't available)";
+        string age = c.FromCache
+            ? "saved copy from " + c.FetchedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)
+            : "downloaded at " + c.FetchedUtc.ToLocalTime().ToString("t", CultureInfo.CurrentCulture);
+        return source + "  ·  revision " + c.Revision + "  ·  " + Plural(c.Pops.Count, "location") + "  ·  " + age;
+    }
+
+    static string Plural(int count, string word) => count + " " + word + (count == 1 ? "" : "s");
+
+    static Dictionary<string, HashSet<string>> NewCodeMap() => new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+    static Dictionary<string, int> NewPingMap() => new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+}
+
+// Native double buffering (LVS_EX_DOUBLEBUFFER) so ping updates don't flicker.
+// The location list. Double-buffered against flicker. RebuildingWindow is true while Windows builds or
+// rebuilds the list's window: .NET Framework puts the rows back then and replays their ticks as ItemChecked
+// events before every row is back, so those events must not be treated as the user's clicks.
+sealed class BufferedListView : ListView
+{
+    bool creatingWindow;
+
+    public BufferedListView()
+    {
+        DoubleBuffered = true;
+    }
+
+    public bool RebuildingWindow => creatingWindow || RecreatingHandle;
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        creatingWindow = true;
+        try
+        {
+            base.OnHandleCreated(e);
+        }
+        finally
+        {
+            creatingWindow = false;
+        }
+    }
+}

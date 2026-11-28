@@ -1,0 +1,15 @@
+# Build output
+bin/
+obj/
+dist/
+tests/bin/
+tests/obj/
+tests/demo/bin/
+tests/demo/obj/
+tests/windows/bin/
+tests/windows/obj/
+
+# Editors
+.vs/
+.idea/
+*.user

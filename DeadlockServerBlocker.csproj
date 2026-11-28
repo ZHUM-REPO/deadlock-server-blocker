@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Deadlock Server Blocker: a small Windows app that blocks Valve relay locations with
+    Windows Firewall rules so Deadlock matchmaking skips them.
+    Targets .NET Framework 4.8, which ships with Windows 10 (1903+) and Windows 11,
+    so the single exe runs without installing anything.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <AssemblyName>DeadlockServerBlocker</AssemblyName>
+    <RootNamespace>DeadlockServerBlocker</RootNamespace>
+    <Version>1.8.0</Version>
+    <Product>Deadlock Server Blocker</Product>
+    <AssemblyTitle>Deadlock Server Blocker</AssemblyTitle>
+    <Company>Deadlock Server Blocker</Company>
+    <Description>Blocks Valve relay locations with Windows Firewall rules so Deadlock matchmaking skips them. Not affiliated with Valve.</Description>
+    <ApplicationManifest>src/app.manifest</ApplicationManifest>
+    <ApplicationIcon>src/app.ico</ApplicationIcon>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DebugType>embedded</DebugType>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="src/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
