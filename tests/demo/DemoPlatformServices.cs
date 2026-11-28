@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -16,6 +18,9 @@ static class PlatformServices
     public static IFirewall CreateFirewall() => Firewall;
     public static IPinger CreatePinger() => new FakePinger(Firewall);
     public static IProcessProbe CreateProcessProbe() => new FakeProcessProbe();
+    public static IUdpEventSource CreateUdpEventSource() => new FakeUdpEventSource();
+    public static IProber CreateProber() => new FakeProber();
+    public static ILoadGenerator CreateLoadGenerator() => new FakeLoad();
     public static string DescribeSystem() => "Linux demo build (Mono), fake firewall";
 }
 
@@ -107,12 +112,36 @@ sealed class FakePinger : IPinger
 
     public async Task<Dictionary<string, int>> PingAsync(IList<RelayPop> pops)
     {
+        Dictionary<string, PingRound> rounds = await PingRoundAsync(pops).ConfigureAwait(false);
+        return rounds.ToDictionary(r => r.Key, r => r.Value.Best, StringComparer.OrdinalIgnoreCase);
+    }
+
+    readonly Random random = new Random(3);
+
+    // Up to four relays per location, a few ms apart, with the odd lost reply, so jitter and loss have something to show.
+    public async Task<Dictionary<string, PingRound>> PingRoundAsync(IList<RelayPop> pops)
+    {
         await Task.Delay(300).ConfigureAwait(false);
         // DSB_DEMO_NOT_ENFORCED=1 acts like a PC where something gets around Windows Firewall.
         bool enforced = Environment.GetEnvironmentVariable("DSB_DEMO_NOT_ENFORCED") != "1";
-        var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (RelayPop pop in pops)
-            result[pop.Code] = enforced && pop.Relays.Any(firewall.IsBlocked) ? -1 : BaseMs(pop.Region) + pop.Code.Sum(c => c) % 9;
+        var result = new Dictionary<string, PingRound>(StringComparer.OrdinalIgnoreCase);
+        lock (random)
+        {
+            foreach (RelayPop pop in pops)
+            {
+                int count = Math.Max(1, IcmpPinger.PingTargets(pop).Count);
+                bool silent = enforced && pop.Relays.Any(firewall.IsBlocked);
+                int baseMs = BaseMs(pop.Region) + pop.Code.Sum(c => c) % 9;
+                // DSB_DEMO_DETOUR=dxb makes that location's ping far higher than its distance explains.
+                if (Environment.GetEnvironmentVariable("DSB_DEMO_DETOUR") == pop.Code)
+                    baseMs += 95;
+                var replies = new int[count];
+                // The odd lost reply, but never the first relay's, so an open location never looks silent.
+                for (int i = 0; i < count; i++)
+                    replies[i] = silent || (i > 0 && random.Next(15) == 0) ? -1 : baseMs + random.Next(6);
+                result[pop.Code] = PingRound.From(replies);
+            }
+        }
         return result;
     }
 
@@ -136,4 +165,122 @@ sealed class FakePinger : IPinger
 sealed class FakeProcessProbe : IProcessProbe
 {
     public bool IsDeadlockRunning() => File.Exists("/tmp/dsb-demo-game-running");
+    public int[] DeadlockProcessIds() => IsDeadlockRunning() ? new[] { FakeUdpEventSource.GamePid } : new int[0];
+}
+
+// Live route in the demo: while /tmp/dsb-demo-in-match exists (and the game "runs"), the game exchanges about 60
+// packets a second with the first relay of the location named in DSB_DEMO_MATCH_RELAY (default dxb).
+sealed class FakeUdpEventSource : IUdpEventSource
+{
+    public const int GamePid = 4242;
+    public event Action<UdpPacketEvent> Packet;
+    Thread thread;
+    volatile bool stop;
+
+    public bool Running => thread != null;
+
+    public bool Start(out string error)
+    {
+        error = null;
+        if (Environment.GetEnvironmentVariable("DSB_DEMO_TRACE_FAILS") == "1")
+        {
+            error = "Windows wouldn't start network tracing (error 5). [demo]";
+            return false;
+        }
+        stop = false;
+        thread = new Thread(Run) { IsBackground = true, Name = "demo live route" };
+        thread.Start();
+        return true;
+    }
+
+    void Run()
+    {
+        IPAddress relay = MatchRelay();
+        while (!stop)
+        {
+            if (relay != null && File.Exists("/tmp/dsb-demo-in-match"))
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    Packet?.Invoke(new UdpPacketEvent { ProcessId = GamePid, Remote = relay, Outgoing = true, Bytes = 140 });
+                    Packet?.Invoke(new UdpPacketEvent { ProcessId = GamePid, Remote = relay, Outgoing = false, Bytes = 420 });
+                }
+            }
+            Thread.Sleep(100);
+        }
+    }
+
+    static IPAddress MatchRelay()
+    {
+        try
+        {
+            string code = Environment.GetEnvironmentVariable("DSB_DEMO_MATCH_RELAY") ?? "dxb";
+            SdrConfig config = SdrConfigParser.Parse(File.ReadAllText(Path.Combine(AppInfo.DataDir, "relay-cache.json")), 1422450);
+            RelayPop pop = config.Pops.FirstOrDefault(p => p.Code == code);
+            return pop == null ? null : IPAddress.Parse(pop.Relays[0]);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    public void Stop()
+    {
+        stop = true;
+        thread = null;
+    }
+
+    public void Dispose() => Stop();
+}
+
+// The analyzer's pings and traceroute in the demo: about 25 ms with a little jitter, more while FakeLoad runs.
+// Traceroute shows six routers, the fifth adding a long hop.
+sealed class FakeProber : IProber
+{
+    static readonly Random random = new Random(11);
+
+    public async Task<ProbeResult> ProbeAsync(IPAddress target, int ttl, int timeoutMs)
+    {
+        await Task.Delay(15).ConfigureAwait(false);
+        lock (random)
+        {
+            if (ttl < 64)
+            {
+                if (ttl == 3)
+                    return ProbeResult.NoReply(IPStatus.TimedOut);
+                long[] hopMs = { 1, 8, 0, 12, 19, 21 };
+                if (ttl <= 6)
+                    return new ProbeResult { Status = IPStatus.TtlExpired, From = IPAddress.Parse("100.64." + ttl + ".1"), RoundTripMs = hopMs[ttl - 1] + random.Next(3) };
+            }
+            if (random.Next(60) == 0)
+                return ProbeResult.NoReply(IPStatus.TimedOut);
+            long extra = FakeLoad.Downloading ? 160 : FakeLoad.Uploading ? 45 : 0;
+            return new ProbeResult { Status = IPStatus.Success, From = target, RoundTripMs = 23 + random.Next(5) + extra };
+        }
+    }
+}
+
+// The bufferbloat test's load in the demo: no real traffic, it just pretends the line is full.
+sealed class FakeLoad : ILoadGenerator
+{
+    public static volatile bool Downloading;
+    public static volatile bool Uploading;
+
+    public async Task SaturateAsync(bool upload, LoadCounter counter, CancellationToken ct)
+    {
+        if (upload) Uploading = true; else Downloading = true;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                counter.Add(upload ? 25000 : 120000);
+                await Task.Delay(10).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (upload) Uploading = false; else Downloading = false;
+        }
+    }
 }

@@ -36,4 +36,7 @@ sealed class FirewallSnapshot
 interface IProcessProbe
 {
     bool IsDeadlockRunning();
+
+    // Process IDs of the running game (empty when it isn't running), so Live route can pick out its traffic.
+    int[] DeadlockProcessIds();
 }

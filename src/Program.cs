@@ -8,7 +8,7 @@ static class Program
     static MainForm mainForm;   // so a crash also shows up in the window's log
 
     [STAThread]
-    static int Main()
+    static int Main(string[] args)
     {
         // Steam's API needs TLS 1.2 or newer. On .NET Framework 4.8 the OS picks the version (1.2 or 1.3),
         // so TLS 1.2 is only switched on when an old runtime default is in place; forcing it would rule out 1.3.
@@ -30,6 +30,15 @@ static class Program
             return 1;
         }
 
+        // Started by the previous version's updater: it closes itself right after starting this one, so wait for
+        // it here, before the single-copy check below would turn this copy away.
+        UpdateHandover handover = UpdateHandover.Parse(args);
+        if (handover != null)
+        {
+            FileLog.Write(AppInfo.Name + " " + AppInfo.Version + " was started by the update from " + handover.FromVersion + "; waiting for it to close.");
+            handover.WaitForOldVersion(TimeSpan.FromSeconds(20));
+        }
+
         bool firstInstance;
         using (var instance = new Mutex(true, @"Local\DeadlockServerBlocker", out firstInstance))
         {
@@ -45,7 +54,9 @@ static class Program
 
             AppSettings settings = AppSettings.Load();
             using (var form = new MainForm(PlatformServices.CreateFirewall(), PlatformServices.CreatePinger(),
-                                           PlatformServices.CreateProcessProbe(), new SdrConfigService(), settings))
+                                           PlatformServices.CreateProcessProbe(), new SdrConfigService(), settings,
+                                           PlatformServices.CreateUdpEventSource(), PlatformServices.CreateProber(),
+                                           PlatformServices.CreateLoadGenerator, handover))
             {
                 mainForm = form;
                 Application.Run(form);

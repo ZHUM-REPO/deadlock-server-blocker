@@ -11,6 +11,8 @@
   <ItemGroup>
     <Compile Include="../src/*.cs" Exclude="../src/Program.cs" />
     <Compile Include="TestRunner.cs" />
+    <Compile Include="AnalyzerTests.cs" />
+    <Compile Include="UpdaterTests.cs" />
     <None Include="sample-sdr.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
@@ -18,5 +20,6 @@
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.Net.Http" />
   </ItemGroup>
 </Project>

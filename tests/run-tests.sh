@@ -20,6 +20,14 @@ echo "ok    no group title edits (they re-create the list window on Windows)"
 dotnet build Tests.csproj -c Release -v quiet -nologo "${EXTRA[@]}"
 
 if command -v mono >/dev/null 2>&1; then
+  # The match graph tests draw text, which Mono's Windows Forms can only do with an X display.
+  if [[ -z "${DISPLAY:-}" ]] && command -v Xvfb >/dev/null 2>&1; then
+    Xvfb :97 -screen 0 1024x768x24 >/dev/null 2>&1 &
+    XVFB=$!
+    trap 'kill $XVFB 2>/dev/null' EXIT
+    export DISPLAY=:97
+    sleep 1
+  fi
   mono bin/Release/net48/DeadlockServerBlocker.Tests.exe
 else
   bin/Release/net48/DeadlockServerBlocker.Tests.exe

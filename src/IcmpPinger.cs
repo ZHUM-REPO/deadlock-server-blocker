@@ -11,8 +11,30 @@ interface IPinger
     // Location code -> best round-trip time in ms, or -1 when none of its relays answered.
     Task<Dictionary<string, int>> PingAsync(IList<RelayPop> pops);
 
+    // The same round with every relay's own result kept, for jitter and packet loss.
+    Task<Dictionary<string, PingRound>> PingRoundAsync(IList<RelayPop> pops);
+
     // Errors and unusual replies (not plain timeouts), each kind logged once.
     void SetLogger(Action<string> log);
+}
+
+// One location's results from one ping round.
+sealed class PingRound
+{
+    public PingRound(int best, int[] replies)
+    {
+        Best = best;
+        Replies = replies;
+    }
+
+    public int Best { get; }        // ms, or -1 when no relay answered
+    public int[] Replies { get; }   // one per relay pinged: ms, or -1 for no reply
+
+    public static PingRound From(int[] replies)
+    {
+        int best = replies.Where(t => t >= 0).DefaultIfEmpty(-1).Min();
+        return new PingRound(best, replies);
+    }
 }
 
 // Pings up to four relays per location. A blocked location stops answering, because the
@@ -39,18 +61,26 @@ sealed class IcmpPinger : IPinger
 
     public async Task<Dictionary<string, int>> PingAsync(IList<RelayPop> pops)
     {
-        KeyValuePair<string, int>[] results = await Task.WhenAll(pops.Select(PingLocationAsync)).ConfigureAwait(false);
+        Dictionary<string, PingRound> rounds = await PingRoundAsync(pops).ConfigureAwait(false);
         var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (KeyValuePair<string, int> result in results)
+        foreach (KeyValuePair<string, PingRound> round in rounds)
+            map[round.Key] = round.Value.Best;
+        return map;
+    }
+
+    public async Task<Dictionary<string, PingRound>> PingRoundAsync(IList<RelayPop> pops)
+    {
+        KeyValuePair<string, PingRound>[] results = await Task.WhenAll(pops.Select(PingLocationAsync)).ConfigureAwait(false);
+        var map = new Dictionary<string, PingRound>(StringComparer.OrdinalIgnoreCase);
+        foreach (KeyValuePair<string, PingRound> result in results)
             map[result.Key] = result.Value;
         return map;
     }
 
-    async Task<KeyValuePair<string, int>> PingLocationAsync(RelayPop pop)
+    async Task<KeyValuePair<string, PingRound>> PingLocationAsync(RelayPop pop)
     {
         int[] times = await Task.WhenAll(PingTargets(pop).Select(PingRelayAsync)).ConfigureAwait(false);
-        int best = times.Where(t => t >= 0).DefaultIfEmpty(-1).Min();
-        return new KeyValuePair<string, int>(pop.Code, best);
+        return new KeyValuePair<string, PingRound>(pop.Code, PingRound.From(times));
     }
 
     // IPv4 relays are pinged whenever a location has any. IPv6 ones only when it has nothing else,

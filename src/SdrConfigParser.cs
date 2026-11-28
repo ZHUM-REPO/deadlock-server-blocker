@@ -96,9 +96,10 @@ static class SdrConfigParser
             string byMap = coordinatesUsable && p.Region == RegionClassifier.Other && p.Geo != null
                 ? RegionClassifier.FromCoordinates(p.Geo.Latitude, p.Geo.Longitude)
                 : null;
+            GeoPoint geo = TrustedGeo(p, byMap, coordinatesUsable);
             pops.Add(byMap != null
-                ? new RelayPop(p.Code, p.Desc, byMap, p.Relays, placedByCoordinates: true)
-                : new RelayPop(p.Code, p.Desc, p.Region, p.Relays));
+                ? new RelayPop(p.Code, p.Desc, byMap, p.Relays, placedByCoordinates: true, geo: geo)
+                : new RelayPop(p.Code, p.Desc, p.Region, p.Relays, geo: geo));
         }
 
         string revision = root.TryGetValue("revision", out object revisionValue) && revisionValue != null
@@ -109,6 +110,21 @@ static class SdrConfigParser
         {
             AppId = appId, Revision = revision, Pops = RegionClassifier.Sort(pops), Skipped = skipped, IgnoredAddresses = ignoredAddresses
         };
+    }
+
+    // The detour check needs each location's real position. Valve's is only kept when its coordinates as a whole
+    // line up with the named locations, and this one either was placed by its position or falls inside the region
+    // its name says. That rules out swapped or sign-flipped entries; a wrong city in the right region (one
+    // Stockholm entry sits on Moscow) is caught later by RelayPosition, which prefers a known city's coordinates.
+    static GeoPoint TrustedGeo(ParsedPop p, string byMap, bool coordinatesUsable)
+    {
+        if (p.Geo == null || !coordinatesUsable)
+            return null;
+        if (byMap != null)
+            return p.Geo;
+        string boxRegion = RegionClassifier.FromCoordinates(p.Geo.Latitude, p.Geo.Longitude);
+        string nameRegion = p.Region == RegionClassifier.China ? RegionClassifier.Asia : p.Region;   // the boxes don't split China from Asia
+        return boxRegion != null && boxRegion == nameRegion ? p.Geo : null;
     }
 
     // A location code from Valve as it can safely appear in the log: no control characters, at most 20 characters.

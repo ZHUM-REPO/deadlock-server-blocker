@@ -3,7 +3,8 @@ using System.Collections.Generic;
 // One Valve relay location ("point of presence"), e.g. fra = Frankfurt, with the relay IPs to block.
 sealed class RelayPop
 {
-    public RelayPop(string code, string desc, string region, List<string> relays, bool isStale = false, bool placedByCoordinates = false)
+    public RelayPop(string code, string desc, string region, List<string> relays, bool isStale = false, bool placedByCoordinates = false,
+                    GeoPoint geo = null)
     {
         Code = code;
         Desc = desc;
@@ -11,6 +12,7 @@ sealed class RelayPop
         Relays = relays;
         IsStale = isStale;
         PlacedByCoordinates = placedByCoordinates;
+        Geo = geo;
     }
 
     public string Code { get; }
@@ -23,6 +25,9 @@ sealed class RelayPop
 
     // True when the name wasn't recognised and the region came from Valve's map coordinates.
     public bool PlacedByCoordinates { get; }
+
+    // Valve's map position, only where it can be trusted (see SdrConfigParser.TrustedGeo); otherwise null.
+    public GeoPoint Geo { get; }
 }
 
 // A latitude/longitude pair from Valve's "geo" field.

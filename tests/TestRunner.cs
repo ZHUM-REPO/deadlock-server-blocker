@@ -189,6 +189,9 @@ static class TestRunner
         SelfTestTargets(config);
         SelfTestVerdicts();
         Report();
+        RouteAndStats(config);
+        AnalyzerTests.Run(Check);
+        UpdaterTests.Run(Check);
 
         Console.WriteLine();
         Console.WriteLine(passed + " passed, " + Failures.Count + " failed");
@@ -412,6 +415,55 @@ static class TestRunner
         Check("report: forward-slash paths masked", DiagnosticsReport.Sanitize("/Users/zz/Library/x", null) == "/Users/<user>/Library/x");
         Check("report: a similar user name isn't half-masked",
               DiagnosticsReport.Sanitize(@"C:\Users\Bobby\x", @"C:\Users\Bob") == @"C:\Users\<user>\x");
+    }
+
+    // 1.9.0: Valve's positions kept only where they can be trusted, the relay position used by the Route column,
+    // and the per-location jitter and loss from ping rounds.
+    static void RouteAndStats(SdrConfig config)
+    {
+        RelayPop dxb = Find(config, "dxb");
+        Check("trusted position kept for a named location", dxb.Geo != null && Math.Abs(dxb.Geo.Latitude - 25.27) < 0.01, dxb.Geo == null ? "null" : dxb.Geo.Latitude.ToString());
+        Check("map-placed location keeps its position", Find(config, "qqa").Geo != null);
+        Check("no position for a location in open sea", Find(config, "qqc").Geo == null);
+        string wrongBox = "{\"pops\":{"
+            + "\"ams\":{\"desc\":\"Amsterdam (Netherlands)\",\"geo\":[4.9,52.37],\"relays\":[{\"ipv4\":\"192.0.2.10\"}]},"
+            + "\"fra\":{\"desc\":\"Frankfurt (Germany)\",\"geo\":[8.68,50.11],\"relays\":[{\"ipv4\":\"192.0.2.20\"}]},"
+            + "\"lhr\":{\"desc\":\"London (England)\",\"geo\":[-0.12,51.5],\"relays\":[{\"ipv4\":\"192.0.2.30\"}]},"
+            + "\"dxb\":{\"desc\":\"Dubai (UAE)\",\"geo\":[55.3,25.27],\"relays\":[{\"ipv4\":\"198.51.100.10\"}]},"
+            + "\"iad\":{\"desc\":\"Sterling (Virginia)\",\"geo\":[-77.43,39.01],\"relays\":[{\"ipv4\":\"203.0.113.10\"}]},"
+            + "\"gru\":{\"desc\":\"Sao Paulo (Brazil)\",\"geo\":[-46.63,-23.55],\"relays\":[{\"ipv4\":\"203.0.113.50\"}]},"
+            + "\"mad\":{\"desc\":\"Madrid (Spain)\",\"geo\":[151.2,-33.8],\"relays\":[{\"ipv4\":\"203.0.113.70\"}]}}}";
+        SdrConfig wrong = SdrConfigParser.Parse(wrongBox, 730);
+        Check("position outside the named region is dropped", wrong.Pops.First(p => p.Code == "mad").Geo == null);
+        Check("positions are dropped when Valve's coordinates are swapped",
+              SdrConfigParser.Parse(wrongBox.Replace("[4.9,52.37]", "[52.37,4.9]").Replace("[8.68,50.11]", "[50.11,8.68]")
+                  .Replace("[-0.12,51.5]", "[51.5,-0.12]").Replace("[55.3,25.27]", "[25.27,55.3]")
+                  .Replace("[-77.43,39.01]", "[39.01,-77.43]").Replace("[-46.63,-23.55]", "[-23.55,-46.63]"), 730)
+                  .Pops.All(p => p.Geo == null));
+
+        // A known city's coordinates win over Valve's (one Stockholm entry sits on Moscow).
+        var sto = new RelayPop("sto", "Stockholm (Kista)", RegionClassifier.Europe, new List<string> { "192.0.2.60" }, geo: new GeoPoint(55.75, 37.62));
+        LatLon? stoAt = RelayPosition.For(sto);
+        Check("route: known city beats Valve's position", stoAt.HasValue && Math.Abs(stoAt.Value.Lat - 59.329) < 0.01, stoAt.ToString());
+        var unknownPlace = new RelayPop("eat", "Moses Lake (Washington)", RegionClassifier.NorthAmerica, new List<string> { "203.0.113.20" }, geo: new GeoPoint(47.13, -119.28));
+        Check("route: Valve's position for a place not in the city list", RelayPosition.For(unknownPlace)?.Lat == 47.13);
+        Check("route: no position, no route", RelayPosition.For(new RelayPop("zz", "Nowhere", RegionClassifier.Other, new List<string> { "203.0.113.99" })) == null);
+        Check("route: old rules have no position", RelayPosition.For(new RelayPop("sto", "Stockholm", RegionClassifier.Other, new List<string>(), isStale: true)) == null);
+        Check("route: place name", RelayPosition.PlaceName("Dubai (United Arab Emirates)") == "Dubai" && RelayPosition.PlaceName("Hong Kong") == "Hong Kong"
+              && RelayPosition.PlaceName("") == "");
+
+        // Jitter and loss for the list
+        var stats = new LocationStats();
+        Check("stats: waiting at first", stats.JitterText() == "…" && stats.LossText() == "…");
+        stats.Add(PingRound.From(new[] { 40, 42, -1, 41 }));
+        stats.Add(PingRound.From(new[] { 44, 45, 46, 47 }));
+        stats.Add(PingRound.From(new[] { 41, -1, -1, 43 }));
+        stats.Add(PingRound.From(new[] { 45, 46, 47, 48 }));
+        Check("stats: jitter from the best of each round", stats.JitterText() == "4 ms", stats.JitterText());          // 40→44→41→45: 4,3,4
+        Check("stats: loss from every relay ping", stats.LossText() == "19%", stats.LossText());                    // 3 of 16
+        Check("stats: round's best", PingRound.From(new[] { -1, 50, 30 }).Best == 30 && PingRound.From(new[] { -1, -1 }).Best == -1);
+        stats.Clear();
+        Check("stats: cleared", stats.JitterText() == "…");
     }
 
     static RelayPop Find(SdrConfig config, string code) => config.Pops.FirstOrDefault(p => p.Code == code);

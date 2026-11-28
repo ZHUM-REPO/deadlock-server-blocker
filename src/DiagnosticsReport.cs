@@ -19,6 +19,7 @@ sealed class ReportData
     public List<string> Waiting = new List<string>();   // ticked but not applied yet
     public int Pending;                                  // rows that differ from the firewall until Apply
     public List<string> BestPingByRegion = new List<string>();
+    public List<string> Analyzer = new List<string>();      // city, Live route, last match, bufferbloat, updates
     public List<string> RecentLog = new List<string>();
 }
 
@@ -45,6 +46,12 @@ static class DiagnosticsReport
         AppendList(sb, "Ticked, waiting for Apply", data.Waiting);
         sb.AppendLine("Pending changes: " + (data.Pending == 0 ? "none" : data.Pending.ToString(CultureInfo.InvariantCulture)));
         sb.AppendLine("Best ping by region: " + (data.BestPingByRegion.Count == 0 ? "none yet" : string.Join(" · ", data.BestPingByRegion)));
+        if (data.Analyzer.Count > 0)
+        {
+            sb.AppendLine("Connection analyzer:");
+            foreach (string line in data.Analyzer)
+                sb.AppendLine("  " + line);
+        }
 
         List<string> log = data.RecentLog.Skip(Math.Max(0, data.RecentLog.Count - MaxLogLines)).ToList();
         sb.AppendLine();

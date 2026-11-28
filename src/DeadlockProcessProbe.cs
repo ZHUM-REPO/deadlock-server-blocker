@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Diagnostics;
 
 // Deadlock runs as deadlock.exe (Steam\steamapps\common\Deadlock\game\bin\win64).
@@ -6,17 +7,20 @@ sealed class DeadlockProcessProbe : IProcessProbe
 {
     static readonly string[] ProcessNames = { "deadlock", "project8" };
 
-    public bool IsDeadlockRunning()
+    public bool IsDeadlockRunning() => DeadlockProcessIds().Length > 0;
+
+    public int[] DeadlockProcessIds()
     {
+        var ids = new List<int>();
         foreach (string name in ProcessNames)
         {
             Process[] found = Process.GetProcessesByName(name);
-            bool any = found.Length > 0;
             foreach (Process process in found)
+            {
+                ids.Add(process.Id);
                 process.Dispose();
-            if (any)
-                return true;
+            }
         }
-        return false;
+        return ids.ToArray();
     }
 }

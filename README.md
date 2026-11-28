@@ -1,6 +1,8 @@
-# Deadlock Server Blocker 1.8.0
+# Deadlock Server Blocker 1.9.0
 
-A small Windows app that blocks Valve relay locations with Windows Firewall rules, so Deadlock matchmaking skips those regions. It works the same way as the Overwatch server blockers and the CS2 server pickers. Not affiliated with Valve.
+A small Windows app that blocks Valve relay locations with Windows Firewall rules, so Deadlock matchmaking skips those regions. It works the same way as the Overwatch server blockers and the CS2 server pickers. It also shows how good your route to each location is, which relay a match actually runs through, and whether a busy connection makes you lag. Not affiliated with Valve.
+
+**Download:** the latest version is on the [Releases page](https://github.com/ZHUM-REPO/deadlock-server-blocker/releases/latest). From 1.9.0 on, the app keeps itself up to date (see [Updates](#updates)).
 
 ## What it does
 
@@ -26,11 +28,14 @@ A small Windows app that blocks Valve relay locations with Windows Firewall rule
   - Auto-unblock, the self-test, errors and crashes.
 
   Checks that repeat in the background (firewall and ping every 15 seconds, Deadlock every 3) only add a line when their result changes. Ping summaries point out blocked locations that still answer and unblocked ones that don't.
-- **Copy report** copies a short plain-text report to the clipboard: app and Windows version, firewall state, relay list, current blocks and their status, best ping per region, the last self-test result and the last 60 log lines. Your Windows user folder is replaced with `%USERPROFILE%` so your account name isn't in it. Paste it into a message when asking for help.
+- **Copy report** copies a short plain-text report to the clipboard: app and Windows version, firewall state, relay list, current blocks and their status, best ping per region, the last self-test result, the connection analyzer's findings and the last 60 log lines. Your Windows user folder is replaced with `%USERPROFILE%` so your account name isn't in it. Paste it into a message when asking for help.
+- **Jitter, Loss and Route columns** next to Ping, and **right-click a location** to traceroute it. See [Connection analyzer](#connection-analyzer).
+- **Connection analyzer** (button in the side panel): Live route, match graphs, the bufferbloat test, and your city for the Route column.
+- **Updates**: checks GitHub for a new version and asks before installing it. See [Updates](#updates).
 
 ## Using it
 
-1. Run `DeadlockServerBlocker-1.8.0.exe` and click **Yes** on the admin prompt. Changing firewall rules needs admin rights. If blocks from last time are still on, the app offers to remove them. Say No if you're about to play with them.
+1. Run `DeadlockServerBlocker-1.9.0.exe` and click **Yes** on the admin prompt. Changing firewall rules needs admin rights. If blocks from last time are still on, the app offers to remove them. Say No if you're about to play with them.
    - The exe isn't code-signed, so Windows SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
    - Some antivirus tools are suspicious of unsigned apps that change firewall rules. Everything it does is in `src/WindowsFirewall.cs`.
 2. The first time, click **Test this PC** (with Deadlock closed). "This PC is ready" means blocks will work here.
@@ -40,6 +45,32 @@ A small Windows app that blocks Valve relay locations with Windows Firewall rule
 6. When you close Deadlock, the blocks come off automatically, as long as auto-unblock is ticked and the app is still open.
 
 Nothing to install: it runs on .NET Framework 4.8, which comes with Windows 10 (version 1903 and later) and Windows 11.
+
+## Connection analyzer
+
+None of this changes your connection; it only measures it.
+
+- **Jitter and Loss** (list columns): from the 15-second ping rounds over the last 5 minutes or so. Jitter is how much a location's ping moves from round to round. Loss counts every relay ping that got no reply. They show `…` for the first minute and `–` for blocked locations, which are silent on purpose.
+- **Route** (list column): compares each location's ping with the lowest ping physics allows over that distance (light in fibre covers about 200 km per millisecond, so about 1 ms of ping per 100 km). Set your city in the Connection analyzer first; until then the column says "(set city)".
+  - **Normal**: the extra ping is within 30 ms, or 1.5 times the minimum, whichever is larger. Cables don't run in straight lines, so some extra is always there.
+  - **Long**: up to twice that allowance.
+  - **Detour**: more than that. The route probably goes the long way round, for example through another country. That's the case where a relay server of your own could help.
+  - These are rules of thumb. On 4G, every ping is 20–40 ms higher, so nearby locations can show Long just because of the 4G link.
+  - The app uses its own list of about 200 cities for the locations it recognises, and Valve's map position for the rest. A few of Valve's positions are wrong, so a recognised city wins.
+- **Traceroute**: right-click a location and choose Traceroute. Each router on the way is tried three times. The highlighted hop is where ping rises most and stays high: that's where the route gets long. Router names often hint at the city they're in. Blocked locations can't be traced, since the block stops the trace too. **Copy** puts the result on the clipboard.
+- **Live route**: while Deadlock runs, the app watches its network traffic through Windows' own event tracing (no driver, nothing installed) and shows which relay the match runs through, with its ping, jitter and loss, under the Deadlock line and in the Connection analyzer. It notices when the game switches relay mid-match. This needs the admin rights the app already has.
+- **Match graphs**: each match is recorded, one ping a second to the relay it runs through, and saved as a CSV and a PNG picture in the `matches` folder next to `log.txt`. The newest 30 are kept. A match starts with game traffic and ends 30 seconds after it stops; anything under a minute isn't kept. Red marks along the bottom are lost pings; a dashed line marks a relay switch.
+- **Bufferbloat test**: measures your ping with the connection quiet, then while it downloads and while it uploads as fast as it can, using Cloudflare's speed test servers (about 12 seconds each, roughly 150 MB on a 100 Mbps line; it asks first). If ping rises a lot, other downloads, uploads or streams make your games lag. **Test with my own speed test** measures for 30 seconds while you run any speed test yourself, for when Cloudflare can't be reached.
+
+## Updates
+
+Each version is built and tested on Windows by GitHub Actions in this repository and published on the [Releases page](https://github.com/ZHUM-REPO/deadlock-server-blocker/releases) with the exe, its SHA-256 checksum and the source code.
+
+- The app checks the latest release about 20 seconds after it starts and every 6 hours after that. It only talks to `api.github.com` and GitHub's download servers, and sends nothing about you.
+- When there's a newer version, an **Update to 1.x.0** button appears at the top of the side panel, and the app asks whether to update. It never asks during a match, while another question is open, while blocks are being changed, or just before auto-unblock runs. Say No and the button stays until you use it.
+- Updating downloads the new exe next to the running one, checks that its SHA-256 matches the published one and that it really is this app at that version, then swaps it in and restarts. Your blocks stay on. A file named `DeadlockServerBlocker-1.9.0.exe` becomes `DeadlockServerBlocker-1.10.0.exe`; a name you chose yourself is kept. If anything goes wrong, the old version is put back.
+- Anyone who can publish releases in this repository can ship a new version to everyone who uses the app, and it runs with admin rights. Keep two-factor authentication on for the GitHub account.
+- Versions before 1.9.0 can't update themselves. Download 1.9.0 once from the Releases page.
 
 ## Playing as a party across regions (read this)
 
@@ -55,14 +86,15 @@ This is a workaround, not a setting Valve supports:
 
 ## Files
 
-- Settings, the saved relay list and the log are in `%LOCALAPPDATA%\DeadlockServerBlocker` (Win+R, paste that path, Enter). The log is `log.txt`; past 1 MB it becomes `log.old.txt` and a new one starts. Nothing is ever uploaded.
+- Settings, the saved relay list and the log are in `%LOCALAPPDATA%\DeadlockServerBlocker` (Win+R, paste that path, Enter). The log is `log.txt`; past 1 MB it becomes `log.old.txt` and a new one starts. Match recordings are in the `matches` folder there, and your city is in `analyzer.ini`. Nothing is ever uploaded.
 - To remove the rules by hand: open **Windows Defender Firewall with Advanced Security** (`wf.msc`), go to **Outbound Rules**, and delete everything in the group "Deadlock Server Blocker". The self-test's temporary rule is `Deadlock Server Blocker - selftest`; it's normally gone within seconds, and **Unblock all** removes it too if it was ever left behind.
 
 ## Building from source
 
 - **Windows:** `dotnet build -c Release`, or open `DeadlockServerBlocker.csproj` in Visual Studio or Rider. The exe is in `bin/Release/net48/`.
+- **GitHub Actions** (`.github/workflows/build.yml`) builds every push on `windows-latest`, runs the unit tests and the Windows-only checks in `tests/windows` (real firewall rules, Live route's event tracing, ICMP ping and traceroute, the updater's file swap), and keeps the exe as a build artifact. Pushing a tag like `v1.9.0` that matches `<Version>` in the .csproj publishes a release, with notes taken from this README's Versions entry.
 - **Linux/macOS:** install the .NET SDK and Mono (`mono-devel`), then run `./build.sh`. This produces `dist/DeadlockServerBlocker-<version>.exe`.
-- **Tests:** `tests/run-tests.sh` covers relay-list parsing, region grouping, address handling, the Apply planner, the self-test's choice of relay and verdicts, which region heading a click lands on, the log's summary lines and file rotation, and the report (including masking the user folder). `tests/demo/run-demo.sh` runs the real UI on Linux with a fake firewall, for smoke testing. Set `DSB_DEMO_NOT_ENFORCED=1` to make the fake firewall ignore its rules, `DSB_DEMO_STUCK_TEST_RULE=1` to make the first removal of the test rule fail, or `DSB_DEMO_FORGET_LIST=1` (with `DSB_DEMO_PRESET`) to start with blocks but no saved relay list. `DSB_DEMO_SCREEN=1024x600x24` runs it on a small screen.
+- **Tests:** `tests/run-tests.sh` covers relay-list parsing, region grouping, address handling, the Apply planner, the self-test's choice of relay and verdicts, which region heading a click lands on, the log's summary lines and file rotation, the report (including masking the user folder), and 1.9.0's connection analyzer (ping statistics, the detour check, traceroute, Live route's packet counting and Windows' event layout, match recording and graphs, the bufferbloat test) and updater (release parsing, checksum and identity checks, the file swap and its undo). On Linux the graph tests need Xvfb, which the script starts itself. `tests/demo/run-demo.sh` runs the real UI on Linux with a fake firewall, for smoke testing. Set `DSB_DEMO_NOT_ENFORCED=1` to make the fake firewall ignore its rules, `DSB_DEMO_STUCK_TEST_RULE=1` to make the first removal of the test rule fail, or `DSB_DEMO_FORGET_LIST=1` (with `DSB_DEMO_PRESET`) to start with blocks but no saved relay list. `DSB_DEMO_SCREEN=1024x600x24` runs it on a small screen. For the analyzer: `touch /tmp/dsb-demo-game-running /tmp/dsb-demo-in-match` makes Live route see a match through Dubai (`DSB_DEMO_MATCH_RELAY=fra` picks another location), `DSB_DEMO_DETOUR=dxb` makes that location's ping far higher than its distance explains, and `DSB_DEMO_TRACE_FAILS=1` makes the event tracing fail to start.
 - **Icon:** `python3 tools/make_icon.py` redraws `src/app.ico` (needs Pillow).
 
 | File | What it does |
@@ -78,9 +110,23 @@ This is a workaround, not a setting Valve supports:
 | `src/LogText.cs` | Wording of the log's summary lines (plans, rule changes, ping rounds) |
 | `src/RegionHeadings.cs` | Works out which region heading a click in the list landed on |
 | `src/DiagnosticsReport.cs` | Copy report: builds the text and masks the user folder |
+| `src/ConnectionAnalyzer.cs` | Runs Live route while Deadlock is open, records matches, keeps your city |
+| `src/AnalyzerWindow.cs`, `src/TracerouteWindow.cs`, `src/MatchGraph.cs`, `src/WrappingLabel.cs` | The Connection analyzer and traceroute windows, and the match graph |
+| `src/LiveRoute.cs`, `src/EtwUdpEventSource.cs` | Finds the relay a match runs through, from Windows' network events |
+| `src/PingStats.cs`, `src/Geo.cs`, `src/Cities.cs` | Jitter and loss, the detour check, and the city list |
+| `src/Traceroute.cs`, `src/Probing.cs` | Traceroute and the analyzer's single pings |
+| `src/MatchRecorder.cs` | When a match starts and ends, its summary, and the CSV files |
+| `src/Bufferbloat.cs` | The bufferbloat test and its use of Cloudflare's speed test servers |
+| `src/Updater.cs` | Checking GitHub for a new version, checking the download, and the file swap |
 
 ## Versions
 
+- **1.9.0**
+  - **Connection analyzer**: Live route shows which relay a match runs through, with its ping, jitter and loss; each match is saved as a graph; the bufferbloat test shows whether a busy connection makes you lag.
+  - **Jitter, Loss and Route columns** in the list. Route compares each location's ping with the lowest possible over its distance and flags detours, once you've set your city.
+  - **Right-click a location to traceroute it**, with the hop where ping jumps highlighted.
+  - **Updates from GitHub**: the app checks for a new version, asks, then downloads, checks and installs it and restarts, keeping your blocks. Each version is now built and tested on Windows by GitHub Actions.
+  - The window is wider, to fit the new columns. It still shrinks to fit small screens.
 - **1.8.0**
   - The log now records everything the app does: every click, tick, question and answer, the relay list download (with entries it skipped and why), firewall state, rules changed outside the app, ping summaries, Deadlock starting and closing, auto-unblock, errors and crashes. Background checks only add a line when something changes.
   - Crashes now also show in the window's log, so **Copy report** includes them.

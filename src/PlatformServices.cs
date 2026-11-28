@@ -33,6 +33,11 @@ static class PlatformServices
     public static IPinger CreatePinger() => new IcmpPinger();
     public static IProcessProbe CreateProcessProbe() => new DeadlockProcessProbe();
 
+    // Live route reads Windows' own network events; the analyzer's pings and traceroute use ICMP.
+    public static IUdpEventSource CreateUdpEventSource() => new EtwUdpEventSource();
+    public static IProber CreateProber() => new IcmpProber();
+    public static ILoadGenerator CreateLoadGenerator() => new CloudflareLoad("DeadlockServerBlocker/" + AppInfo.Version);
+
     // For the report, e.g. "Windows 11 23H2 (build 22631.4460), 64-bit, .NET Framework 4.8.1 (release 533325)".
     public static string DescribeSystem()
     {

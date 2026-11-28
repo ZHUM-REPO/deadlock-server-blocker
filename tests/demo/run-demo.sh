@@ -15,6 +15,10 @@ rm -rf "$DATA" && mkdir -p "$DATA"
 cp ../sample-sdr.json "$DATA/relay-cache.json"
 python3 -c "import datetime as d; print('1422450|%d' % ((d.datetime.now(d.UTC).replace(tzinfo=None) - d.datetime(1, 1, 1)).total_seconds() * 10**7))" > "$DATA/relay-cache.txt"
 rm -f /tmp/dsb-demo-game-running
+# DSB_DEMO_HOME="Riyadh, Saudi Arabia|24.714,46.675" starts with that city set for the Route column.
+if [[ -n "${DSB_DEMO_HOME:-}" ]]; then
+  printf 'home_name=%s\nhome=%s\n' "${DSB_DEMO_HOME%%|*}" "${DSB_DEMO_HOME##*|}" > "$DATA/analyzer.ini"
+fi
 
 pkill -f "Xvfb :99" 2>/dev/null || true
 pkill -f DeadlockServerBlocker.Demo.exe 2>/dev/null || true

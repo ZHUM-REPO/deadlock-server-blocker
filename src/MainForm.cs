@@ -1,15 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Net;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-// The window: relay locations grouped by region with live ping, the Block Europe preset,
-// Apply / Unblock all, the firewall banner, and the auto-unblock watcher for Deadlock.
-sealed class MainForm : Form
+// The window: relay locations grouped by region with live ping, jitter, loss and route, the Block Europe preset,
+// Apply / Unblock all, the firewall banner, the auto-unblock watcher for Deadlock, Live route and updates.
+sealed class MainForm : Form, IAnalyzerHost
 {
     static readonly Color GoodColor = Color.FromArgb(0, 122, 61);
     static readonly Color BadColor = Color.FromArgb(196, 32, 32);
@@ -20,12 +23,20 @@ sealed class MainForm : Form
     const int PingIntervalMs = 15000;
     const int GamePollIntervalMs = 3000;
     const int ClosedPollsBeforeUnblock = 2;   // about 6 seconds without deadlock.exe before blocks come off
+    const int FirstUpdateCheckDelayMs = 20000;
+    const int UpdateCheckIntervalMs = 6 * 60 * 60 * 1000;
+
+    // Columns of the list
+    const int PingColumn = 3, JitterColumn = 4, LossColumn = 5, RouteColumn = 6, StatusColumn = 7;
 
     readonly IFirewall firewall;
     readonly IPinger pinger;
     readonly IProcessProbe gameProbe;
     readonly SdrConfigService configService;
     readonly AppSettings settings;
+    readonly ConnectionAnalyzer analyzer;
+    readonly UpdateHandover handover;   // set when this copy was started by the previous version's update
+    readonly SelfUpdater updater = new SelfUpdater();
 
     // Every firewall read or write goes through this gate, one at a time.
     readonly System.Threading.SemaphoreSlim firewallGate = new System.Threading.SemaphoreSlim(1, 1);
@@ -34,6 +45,8 @@ sealed class MainForm : Form
     List<RelayPop> pops = new List<RelayPop>();
     Dictionary<string, HashSet<string>> blocked = NewCodeMap();   // this app's rules: location code -> IPs
     Dictionary<string, int> pings = NewPingMap();                 // location code -> ms, -1 = no reply
+    readonly Dictionary<string, LocationStats> stats = new Dictionary<string, LocationStats>(StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, RelayInfo> relayByIp = new Dictionary<string, RelayInfo>(StringComparer.OrdinalIgnoreCase);   // for Live route
     FirewallStatus firewallStatus;
 
     int busyCount;              // > 0 while the relay list loads or rules are being changed
@@ -47,10 +60,19 @@ sealed class MainForm : Form
     bool closeConfirmed;
     bool gameSeenRunning;
     int gameClosedPolls;
+    int dialogDepth;            // > 0 while one of this window's message boxes is open
+
+    // Updates
+    ReleaseInfo availableUpdate;
+    bool updateOffered;         // already asked about availableUpdate this session
+    bool updating;
+    bool loggedUpToDate;
+    string loggedUpdateProblem;
 
     Label sourceLabel;
     Label firewallLabel;
     Label gameLabel;
+    Label liveLabel;
     Label pendingLabel;
     BufferedListView list;
     Button blockEuropeButton;
@@ -61,7 +83,14 @@ sealed class MainForm : Form
     Button reloadButton;
     Button testButton;
     Button copyReportButton;
+    Button analyzerButton;
+    Button updateButton;
     CheckBox autoUnblockCheck;
+    ContextMenuStrip rowMenu;
+    ToolStripMenuItem traceMenuItem;
+    ToolStripMenuItem copyAddressMenuItem;
+    RelayPop menuPop;           // the row the context menu was opened on
+    AnalyzerWindow analyzerWindow;
     TextBox logBox;
     readonly List<string> recentLog = new List<string>();   // last log lines, for Copy report
     int copyClicks;                                          // so an earlier click can't reset "Copied ✓" early
@@ -76,16 +105,20 @@ sealed class MainForm : Form
     string lastSelfTest = "not run this session";
     readonly Timer pingTimer = new Timer { Interval = PingIntervalMs };
     readonly Timer gameTimer = new Timer { Interval = GamePollIntervalMs };
+    readonly Timer updateTimer = new Timer { Interval = UpdateCheckIntervalMs };
     readonly ToolTip tips = new ToolTip();
 
-    public MainForm(IFirewall firewall, IPinger pinger, IProcessProbe gameProbe, SdrConfigService configService, AppSettings settings)
+    public MainForm(IFirewall firewall, IPinger pinger, IProcessProbe gameProbe, SdrConfigService configService, AppSettings settings,
+                    IUdpEventSource udpSource, IProber prober, Func<ILoadGenerator> loadFactory, UpdateHandover handover)
     {
         this.firewall = firewall;
         this.pinger = pinger;
         this.gameProbe = gameProbe;
         this.configService = configService;
         this.settings = settings;
+        this.handover = handover;
         BuildUi();
+        analyzer = new ConnectionAnalyzer(this, udpSource, prober) { LoadFactory = loadFactory };
     }
 
     // ---------------------------------------------------------------- layout
@@ -97,7 +130,7 @@ sealed class MainForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = SystemFonts.MessageBoxFont;
         Text = AppInfo.Name + " " + AppInfo.Version;
-        ClientSize = new Size(960, 720);
+        ClientSize = new Size(1180, 720);   // wide enough for the Jitter, Loss and Route columns without a horizontal scrollbar
         MinimumSize = new Size(800, 600);
         StartPosition = FormStartPosition.CenterScreen;
         Padding = new Padding(12);
@@ -109,11 +142,13 @@ sealed class MainForm : Form
         firewallLabel = InfoLabel("Checking Windows Firewall…");
         firewallLabel.Font = new Font(Font, FontStyle.Bold);
         gameLabel = InfoLabel("Deadlock: checking…");
+        liveLabel = InfoLabel("");
+        liveLabel.Visible = false;   // only while Deadlock runs, so the window is no taller than before otherwise
         var header = new FlowLayoutPanel
         {
             Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(0, 0, 0, 10)
         };
-        header.Controls.AddRange(new Control[] { title, sourceLabel, firewallLabel, gameLabel });
+        header.Controls.AddRange(new Control[] { title, sourceLabel, firewallLabel, gameLabel, liveLabel });
 
         list = new BufferedListView
         {
@@ -124,7 +159,16 @@ sealed class MainForm : Form
         list.Columns.Add("Code", 52);
         list.Columns.Add("Relays", 55, HorizontalAlignment.Right);
         list.Columns.Add("Ping", 70, HorizontalAlignment.Right);
+        list.Columns.Add("Jitter", 62, HorizontalAlignment.Right);
+        list.Columns.Add("Loss", 56, HorizontalAlignment.Right);
+        list.Columns.Add("Route", 124);
         list.Columns.Add("Status", 240);
+
+        traceMenuItem = new ToolStripMenuItem("Traceroute…");
+        copyAddressMenuItem = new ToolStripMenuItem("Copy relay address");
+        rowMenu = new ContextMenuStrip();
+        rowMenu.Items.AddRange(new ToolStripItem[] { traceMenuItem, copyAddressMenuItem });
+        list.ContextMenuStrip = rowMenu;
 
         blockEuropeButton = SideButton("Block Europe", "Ticks every European relay location and applies it right away.");
         blockEuropeButton.UseVisualStyleBackColor = false;
@@ -153,8 +197,18 @@ sealed class MainForm : Form
         copyReportButton = SideButton("Copy report",
             "Copies a short report (firewall state, blocks, ping, recent log) to paste into a message. Your Windows user folder is masked.",
             half: true);
+        analyzerButton = SideButton("Connection analyzer…",
+            "Live route (which relay Deadlock uses right now), match graphs, the bufferbloat test, and your city for the Route column.");
+        updateButton = SideButton("Update", "Downloads the new version from GitHub, checks it, and restarts the app. Your blocks stay on.");
+        updateButton.UseVisualStyleBackColor = false;
+        updateButton.BackColor = GoodColor;
+        updateButton.ForeColor = Color.White;
+        updateButton.FlatStyle = FlatStyle.Flat;
+        updateButton.FlatAppearance.BorderSize = 0;
+        updateButton.Font = new Font(Font, FontStyle.Bold);
+        updateButton.Visible = false;
         // Blocking mid-match is covered by the question the app asks whenever Deadlock is running.
-        Label tip = SideNote("Click a region's heading, like Asia, to block all of it.\n\n"
+        Label tip = SideNote("Click a region's heading, like Asia, to block all of it. Right-click a location to traceroute it.\n\n"
                              + "\"Blocked ✓\" means those relays stopped answering ping, so the block works.");
         tip.Margin = new Padding(3, 12, 3, 0);
 
@@ -166,8 +220,8 @@ sealed class MainForm : Form
         };
         side.Controls.AddRange(new Control[]
         {
-            blockEuropeButton, applyButton, pendingLabel, ButtonPair(blockAllButton, unblockAllButton), autoUnblockCheck,
-            ButtonPair(refreshPingButton, reloadButton), ButtonPair(testButton, copyReportButton), tip
+            updateButton, blockEuropeButton, applyButton, pendingLabel, ButtonPair(blockAllButton, unblockAllButton), autoUnblockCheck,
+            ButtonPair(refreshPingButton, reloadButton), ButtonPair(testButton, copyReportButton), analyzerButton, tip
         });
 
         logBox = new TextBox
@@ -228,13 +282,21 @@ sealed class MainForm : Form
         reloadButton.Click += OnReloadClick;
         testButton.Click += OnTestClick;
         copyReportButton.Click += OnCopyReportClick;
+        analyzerButton.Click += OnAnalyzerClick;
+        updateButton.Click += OnUpdateClick;
         autoUnblockCheck.CheckedChanged += OnAutoUnblockChanged;
         list.ItemChecked += OnItemChecked;
         list.MouseDown += OnListMouseDown;
         list.MouseMove += OnListMouseMove;
         list.Resize += OnListResize;
+        rowMenu.Opening += OnRowMenuOpening;
+        traceMenuItem.Click += OnTraceMenuClick;
+        copyAddressMenuItem.Click += OnCopyAddressClick;
         pingTimer.Tick += OnPingTimerTick;
         gameTimer.Tick += OnGameTimerTick;
+        updateTimer.Tick += OnUpdateTimerTick;
+        analyzer.Updated += OnAnalyzerUpdated;
+        analyzer.HomeChanged += OnHomeChanged;
         firewall.SetLogger(Log);
         pinger.SetLogger(Log);
         configService.Log = Log;
@@ -246,12 +308,19 @@ sealed class MainForm : Form
             + Plural(settings.KnownCodes.Count, "remembered location code") + ".");
         if (settings.LoadProblem != null)
             Log("Couldn't read the saved settings, so the defaults are used: " + settings.LoadProblem);
+        Log("City for the Route column: " + (analyzer.Settings.Home.HasValue ? analyzer.Settings.HomeName + "." : "not set (set it in Connection analyzer)."));
         if (shrunk)
             Log("Shrank the window to fit the screen: " + Width + "×" + Height + ".");
+        RemoveLeftoverDownloads();
         try
         {
             await ReloadAsync();
-            await OfferToRemoveLeftoverBlocksAsync();   // before the timers start, so nothing changes underneath the question
+            // Before the timers start, so nothing changes underneath the question. After an update the blocks
+            // were simply carried over, so there's nothing to ask.
+            if (handover != null)
+                await FinishUpdateAsync();
+            else
+                await OfferToRemoveLeftoverBlocksAsync();
         }
         finally
         {
@@ -261,9 +330,14 @@ sealed class MainForm : Form
             {
                 pingTimer.Start();
                 gameTimer.Start();
+                updateTimer.Start();
+                analyzer.StartTimer();
             }
         }
         await PollGameAsync();
+        await Task.Delay(FirstUpdateCheckDelayMs);
+        if (!IsDisposed)
+            await CheckForUpdatesAsync();
     }
 
     // The window is laid out at 960×720 and Windows scales it with the display scaling, so at 150 % on a 1080p
@@ -341,13 +415,23 @@ sealed class MainForm : Form
         reloadButton.Click -= OnReloadClick;
         testButton.Click -= OnTestClick;
         copyReportButton.Click -= OnCopyReportClick;
+        analyzerButton.Click -= OnAnalyzerClick;
+        updateButton.Click -= OnUpdateClick;
         autoUnblockCheck.CheckedChanged -= OnAutoUnblockChanged;
         list.ItemChecked -= OnItemChecked;
         list.MouseDown -= OnListMouseDown;
         list.MouseMove -= OnListMouseMove;
         list.Resize -= OnListResize;
+        rowMenu.Opening -= OnRowMenuOpening;
+        traceMenuItem.Click -= OnTraceMenuClick;
+        copyAddressMenuItem.Click -= OnCopyAddressClick;
         pingTimer.Tick -= OnPingTimerTick;
         gameTimer.Tick -= OnGameTimerTick;
+        updateTimer.Stop();
+        updateTimer.Tick -= OnUpdateTimerTick;
+        analyzer.Updated -= OnAnalyzerUpdated;
+        analyzer.HomeChanged -= OnHomeChanged;
+        analyzer.Dispose();   // stops Live route and saves a match that's still being recorded
         firewall.SetLogger(null);
         pinger.SetLogger(null);
         configService.Log = null;
@@ -361,6 +445,8 @@ sealed class MainForm : Form
         {
             pingTimer.Dispose();
             gameTimer.Dispose();
+            updateTimer.Dispose();
+            rowMenu.Dispose();
             tips.Dispose();
         }
         base.Dispose(disposing);
@@ -809,12 +895,13 @@ sealed class MainForm : Form
             {
                 pingAgain = false;
                 int generation = pingGeneration;
-                Dictionary<string, int> result = await pinger.PingAsync(pops.ToList());
+                Dictionary<string, PingRound> rounds = await pinger.PingRoundAsync(pops.ToList());
                 if (IsDisposed)
                     return;
                 if (generation == pingGeneration)
                 {
-                    pings = result;
+                    pings = rounds.ToDictionary(r => r.Key, r => r.Value.Best, StringComparer.OrdinalIgnoreCase);
+                    AddToStats(rounds);
                     UpdateRows();
                     LogPingRound();
                 }
@@ -854,10 +941,32 @@ sealed class MainForm : Form
         UpdateRows();
     }
 
+    // Jitter and loss only count rounds where the location was open: a blocked location is silent on purpose,
+    // so its numbers are cleared and start again once it's unblocked.
+    void AddToStats(Dictionary<string, PingRound> rounds)
+    {
+        foreach (RelayPop pop in pops)
+        {
+            if (pop.IsStale || blocked.ContainsKey(pop.Code))
+            {
+                if (stats.TryGetValue(pop.Code, out LocationStats old))
+                    old.Clear();
+                continue;
+            }
+            if (!rounds.TryGetValue(pop.Code, out PingRound round))
+                continue;
+            if (!stats.TryGetValue(pop.Code, out LocationStats s))
+                stats[pop.Code] = s = new LocationStats();
+            s.Add(round);
+        }
+    }
+
     // Auto-unblock: once deadlock.exe has been seen running, blocks come off a few seconds after it exits.
     async Task PollGameAsync()
     {
-        bool running = IsGameRunning();
+        int[] gameIds = GameProcessIds();
+        bool running = gameIds.Length > 0;
+        analyzer.SetDeadlockProcesses(gameIds);
         bool armed = autoUnblockCheck.Checked && blocked.Count > 0;
         if (running != loggedGameRunning)
         {
@@ -887,7 +996,10 @@ sealed class MainForm : Form
         gameLabel.Text = text;
 
         if (!armed || running || !gameSeenRunning)
+        {
+            MaybeOfferUpdate(running);
             return;
+        }
         gameClosedPolls++;
         if (gameClosedPolls < ClosedPollsBeforeUnblock || changingRules)
             return;
@@ -958,8 +1070,16 @@ sealed class MainForm : Form
         foreach (string line in notes.Lines)
             Log("Test: " + line);
         Log("Test " + notes.Verdict + "." + (notes.Failed && notes.Advice != null ? " " + LogText.OneLine(notes.Advice) : ""));
-        MessageBox.Show(this, notes.Message(), AppInfo.Name + ": test " + notes.Verdict, MessageBoxButtons.OK,
-            notes.Failed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        dialogDepth++;
+        try
+        {
+            MessageBox.Show(this, notes.Message(), AppInfo.Name + ": test " + notes.Verdict, MessageBoxButtons.OK,
+                notes.Failed ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        }
+        finally
+        {
+            dialogDepth--;
+        }
 
         logNextPing = true;
         InvalidatePings();
@@ -1101,7 +1221,9 @@ sealed class MainForm : Form
         {
             var pop = (RelayPop)item.Tag;
             RowState state = DescribeRow(pop, item.Checked, anyRelayAnswers);
-            string line = pop.Code + "  " + pop.Desc + ": " + state.Status + " (ping " + state.Ping + ")";
+            string line = pop.Code + "  " + pop.Desc + ": " + state.Status + " (ping " + state.Ping
+                          + (state.Jitter != "–" && state.Jitter != "…" ? ", jitter " + state.Jitter + ", loss " + state.Loss : "")
+                          + (state.Route != "–" ? ", route " + state.Route : "") + ")";
             if (blocked.ContainsKey(pop.Code))
                 data.Blocks.Add(line);
             else if (state.Pending)
@@ -1120,6 +1242,10 @@ sealed class MainForm : Form
             data.BestPingByRegion.Add(best == null ? region + " no reply" : region + " " + pings[best.Code] + " ms (" + best.Code + ")");
         }
 
+        data.Analyzer.AddRange(analyzer.ReportLines());
+        data.Analyzer.Add(availableUpdate != null ? "Update available: " + availableUpdate.VersionText
+                          : loggedUpdateProblem != null ? LogText.OneLine(loggedUpdateProblem)
+                          : loggedUpToDate ? "Updates: this is the latest version" : "Updates: not checked yet");
         data.RecentLog.AddRange(recentLog);
         return DiagnosticsReport.Build(data, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
     }
@@ -1186,6 +1312,15 @@ sealed class MainForm : Form
         }
         pops = RegionClassifier.Sort(all);
 
+        // Relay address -> location, so Live route can name the relay a match runs through.
+        var byIp = new Dictionary<string, RelayInfo>(StringComparer.OrdinalIgnoreCase);
+        foreach (RelayPop pop in pops.Where(p => !p.IsStale))
+        {
+            foreach (string ip in pop.Relays)
+                byIp[ip] = new RelayInfo(pop.Code, pop.Desc);
+        }
+        relayByIp = byIp;
+
         suppressCheckEvents = true;
         list.BeginUpdate();
         try
@@ -1213,8 +1348,11 @@ sealed class MainForm : Form
                 }
                 item.SubItems.Add(pop.Code);
                 item.SubItems.Add(pop.Relays.Count.ToString(CultureInfo.InvariantCulture));
-                item.SubItems.Add("…");
-                item.SubItems.Add("");
+                item.SubItems.Add("…");   // ping
+                item.SubItems.Add("");    // jitter
+                item.SubItems.Add("");    // loss
+                item.SubItems.Add("");    // route
+                item.SubItems.Add("");    // status
                 item.Checked = ticks != null && ticks.TryGetValue(pop.Code, out bool ticked) ? ticked : blocked.ContainsKey(pop.Code);
                 list.Items.Add(item);
             }
@@ -1290,8 +1428,11 @@ sealed class MainForm : Form
                 if (!(item?.Tag is RelayPop pop))
                     continue;
                 RowState state = DescribeRow(pop, item.Checked, anyRelayAnswers);
-                SetCell(item, 3, state.Ping, SystemColors.WindowText);
-                SetCell(item, 4, state.Status, state.Color);
+                SetCell(item, PingColumn, state.Ping, SystemColors.WindowText);
+                SetCell(item, JitterColumn, state.Jitter, SystemColors.WindowText);
+                SetCell(item, LossColumn, state.Loss, state.LossColor);
+                SetCell(item, RouteColumn, state.Route, state.RouteColor);
+                SetCell(item, StatusColumn, state.Status, state.Color);
                 if (state.Pending)
                     pending++;
             }
@@ -1300,6 +1441,11 @@ sealed class MainForm : Form
         {
             list.EndUpdate();
         }
+
+        // Column titles can change without upsetting the list (unlike group titles).
+        string routeTitle = analyzer != null && analyzer.Settings.Home.HasValue ? "Route" : "Route (set city)";
+        if (list.Columns[RouteColumn].Text != routeTitle)
+            list.Columns[RouteColumn].Text = routeTitle;
 
         pendingLabel.Text = pending == 0 ? "No pending changes" : Plural(pending, "change") + " not applied yet";
         pendingLabel.ForeColor = pending == 0 ? SystemColors.GrayText : PendingColor;
@@ -1317,15 +1463,21 @@ sealed class MainForm : Form
         public string Status;
         public Color Color;
         public string Ping;
+        public string Jitter;
+        public string Loss;
+        public Color LossColor;
+        public string Route;
+        public Color RouteColor;
         public bool Pending;   // differs from the firewall until Apply
     }
 
-    // One row's ping and status text. Used by the list and by Copy report, so both always agree.
+    // One row's text. Used by the list and by Copy report, so both always agree.
     RowState DescribeRow(RelayPop pop, bool ticked, bool anyRelayAnswers)
     {
         bool hasRule = blocked.ContainsKey(pop.Code);
         bool havePing = pings.TryGetValue(pop.Code, out int ms);
         var state = new RowState { Ping = !havePing ? "…" : ms >= 0 ? ms + " ms" : hasRule ? "blocked" : "no reply" };
+        DescribeQuality(pop, hasRule, havePing && ms >= 0 ? ms : (int?)null, state);
 
         if (hasRule && !ticked) { state.Status = "Unblocks when you Apply"; state.Color = PendingColor; state.Pending = true; }
         else if (!hasRule && pop.IsStale) { state.Status = "Old rule removed"; state.Color = SystemColors.GrayText; }
@@ -1337,6 +1489,40 @@ sealed class MainForm : Form
         else if (hasRule) { state.Status = "Blocked ✓"; state.Color = GoodColor; }
         else { state.Status = "Open"; state.Color = SystemColors.GrayText; }
         return state;
+    }
+
+    // Jitter, loss and route. Blocked locations are silent on purpose, so they get dashes.
+    void DescribeQuality(RelayPop pop, bool hasRule, int? ms, RowState state)
+    {
+        state.LossColor = SystemColors.WindowText;
+        state.RouteColor = SystemColors.WindowText;
+        if (pop.IsStale || hasRule)
+        {
+            state.Jitter = state.Loss = state.Route = "–";
+            return;
+        }
+        if (stats.TryGetValue(pop.Code, out LocationStats s))
+        {
+            state.Jitter = s.JitterText();
+            state.Loss = s.LossText();
+            if (s.Enough && (s.Replies.LossPercent ?? 0) >= 5)
+                state.LossColor = BadColor;
+        }
+        else
+        {
+            state.Jitter = state.Loss = "…";
+        }
+
+        LatLon? home = analyzer?.Settings.Home;
+        LatLon? where = RelayPosition.For(pop);
+        if (!home.HasValue || !where.HasValue || !ms.HasValue)
+        {
+            state.Route = "–";
+            return;
+        }
+        DetourResult route = DetourCheck.Evaluate(home.Value, where.Value, ms.Value);
+        state.Route = DetourCheck.Describe(route);
+        state.RouteColor = route.Verdict == RouteVerdict.Detour ? BadColor : route.Verdict == RouteVerdict.Long ? PendingColor : SystemColors.WindowText;
     }
 
     static void SetCell(ListViewItem item, int index, string text, Color color)
@@ -1363,15 +1549,357 @@ sealed class MainForm : Form
 
     void FitStatusColumn()
     {
-        if (list.Columns.Count < 5)
+        if (list.Columns.Count <= StatusColumn)
             return;
         int used = 0;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < StatusColumn; i++)
             used += list.Columns[i].Width;
         // Leave room for the vertical scrollbar even before it appears, so no horizontal one shows up.
         int width = list.ClientSize.Width - used - SystemInformation.VerticalScrollBarWidth - 4;
         if (width > 160)
-            list.Columns[4].Width = width;
+            list.Columns[StatusColumn].Width = width;
+    }
+
+    // ---------------------------------------------------------------- Connection analyzer
+
+    void OnAnalyzerClick(object sender, EventArgs e)
+    {
+        Log("Clicked Connection analyzer.");
+        if (analyzerWindow == null || analyzerWindow.IsDisposed)
+        {
+            analyzerWindow = new AnalyzerWindow(analyzer);
+            analyzerWindow.FormClosed += (s, args) => analyzerWindow = null;
+            analyzerWindow.Show(this);
+        }
+        else
+        {
+            if (analyzerWindow.WindowState == FormWindowState.Minimized)
+                analyzerWindow.WindowState = FormWindowState.Normal;
+            analyzerWindow.Activate();
+        }
+    }
+
+    // Live route's line under the Deadlock line, shown while the game runs.
+    void OnAnalyzerUpdated()
+    {
+        if (IsDisposed)
+            return;
+        bool show = analyzer.DeadlockRunning;
+        if (show)
+        {
+            string text = analyzer.ShortStatus();
+            if (liveLabel.Text != text)
+                liveLabel.Text = text;
+        }
+        if (liveLabel.Visible != show)
+            liveLabel.Visible = show;
+    }
+
+    void OnHomeChanged() => UpdateRows();
+
+    // Right-click on a location: traceroute it, or copy the relay address that's pinged.
+    void OnRowMenuOpening(object sender, CancelEventArgs e)
+    {
+        ListViewItem item = list.HitTest(list.PointToClient(Cursor.Position)).Item;
+        if (item == null && list.FocusedItem != null && list.FocusedItem.Selected)
+            item = list.FocusedItem;   // opened from the keyboard
+        menuPop = item?.Tag as RelayPop;
+        if (menuPop == null || menuPop.IsStale || IcmpPinger.PingTargets(menuPop).Count == 0)
+        {
+            e.Cancel = true;
+            return;
+        }
+        if (!item.Selected)
+        {
+            list.SelectedItems.Clear();
+            item.Selected = true;
+        }
+        bool isBlocked = blocked.ContainsKey(menuPop.Code);
+        traceMenuItem.Text = isBlocked ? "Traceroute… (unblock it first)" : "Traceroute " + menuPop.Desc + "…";
+        traceMenuItem.Enabled = !isBlocked;
+    }
+
+    void OnTraceMenuClick(object sender, EventArgs e)
+    {
+        RelayPop pop = menuPop;
+        if (pop == null)
+            return;
+        Log("Clicked Traceroute for " + PopName(pop.Code) + ".");
+        if (blocked.ContainsKey(pop.Code))
+        {
+            ShowInfo("Traceroute", pop.Desc + " is blocked, so traceroute can't reach it. Unblock it first.");
+            return;
+        }
+        if (!IPAddress.TryParse(IcmpPinger.PingTargets(pop).First(), out IPAddress target))
+            return;
+        new TracerouteWindow(target, pop.Desc + " (" + pop.Code + ")", analyzer.Prober, Log, Font).Show(this);
+    }
+
+    void OnCopyAddressClick(object sender, EventArgs e)
+    {
+        RelayPop pop = menuPop;
+        if (pop == null)
+            return;
+        string ip = IcmpPinger.PingTargets(pop).First();
+        try
+        {
+            Clipboard.SetDataObject(ip, true, 5, 100);
+            Log("Copied " + PopName(pop.Code) + "'s relay address " + ip + ".");
+        }
+        catch (Exception ex)
+        {
+            ShowError("Couldn't copy", ex.Message);
+        }
+    }
+
+    // What the analyzer needs from this window.
+    string IAnalyzerHost.DataDir => AppInfo.DataDir;
+    Font IAnalyzerHost.UiFont => Font;
+    void IAnalyzerHost.Log(string message) => Log(message);
+
+    RelayInfo IAnalyzerHost.FindRelay(IPAddress address) =>
+        address != null && relayByIp.TryGetValue(address.ToString(), out RelayInfo relay) ? relay : null;
+
+    bool IAnalyzerHost.IsBlocked(IPAddress address)
+    {
+        string ip = address?.ToString();
+        return ip != null && blocked.Values.Any(set => set.Contains(ip));
+    }
+
+    // The bufferbloat test pings the open location with the lowest ping.
+    IPAddress IAnalyzerHost.BestUnblockedRelay()
+    {
+        RelayPop best = pops.Where(p => !p.IsStale && !blocked.ContainsKey(p.Code) && pings.TryGetValue(p.Code, out int ms) && ms >= 0)
+                            .OrderBy(p => pings[p.Code])
+                            .FirstOrDefault();
+        string ip = best == null ? null : IcmpPinger.PingTargets(best).FirstOrDefault();
+        return ip != null && IPAddress.TryParse(ip, out IPAddress address) ? address : null;
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    async void OnUpdateTimerTick(object sender, EventArgs e) => await CheckForUpdatesAsync();
+
+    async void OnUpdateClick(object sender, EventArgs e)
+    {
+        Log("Clicked " + updateButton.Text + ".");
+        await InstallUpdateAsync();
+    }
+
+    // Asks GitHub for the latest release. A newer one shows the Update button and, when nothing else is going
+    // on, the question. Problems are logged once and checked again in six hours.
+    async Task CheckForUpdatesAsync()
+    {
+        if (updating || IsDisposed)
+            return;
+        ReleaseInfo found;
+        Version current;
+        if (!VersionNumbers.TryParse(AppInfo.Version, out current))
+            return;
+        try
+        {
+            found = await Task.Run(() => updater.FindNewer(current));
+        }
+        catch (Exception ex)
+        {
+            if (IsDisposed)
+                return;
+            string problem = "Couldn't check for updates: " + DescribeUpdateError(ex);
+            if (problem != loggedUpdateProblem)
+                Log(problem);
+            loggedUpdateProblem = problem;
+            return;
+        }
+        if (IsDisposed)
+            return;
+        loggedUpdateProblem = null;
+        if (found == null)
+        {
+            if (!loggedUpToDate)
+                Log("Checked for updates: " + AppInfo.Version + " is the latest version.");
+            loggedUpToDate = true;
+            return;
+        }
+        if (availableUpdate == null || found.Version > availableUpdate.Version)
+        {
+            availableUpdate = found;
+            updateOffered = false;
+            updateButton.Text = "Update to " + found.VersionText;
+            updateButton.Visible = true;
+            Log("Version " + found.VersionText + " is available (this is " + AppInfo.Version + ").");
+        }
+        MaybeOfferUpdate(IsGameRunning());
+    }
+
+    static string DescribeUpdateError(Exception ex)
+    {
+        if (ex is WebException web && web.Response is HttpWebResponse response)
+        {
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return "no version has been published on GitHub yet.";
+            if ((int)response.StatusCode == 403 || (int)response.StatusCode == 429)
+                return "GitHub is limiting requests right now; it'll try again later.";
+            return "GitHub answered " + (int)response.StatusCode + " " + response.StatusDescription + ".";
+        }
+        return LogText.OneLine(ex.GetBaseException().Message);
+    }
+
+    // Asks once per new version, only when nothing else is going on: not in a match, no other question open,
+    // no rule change running, no auto-unblock about to happen and no bufferbloat test running.
+    void MaybeOfferUpdate(bool gameRunning)
+    {
+        if (availableUpdate == null || updateOffered || updating || Busy || dialogDepth > 0 || gameRunning || IsDisposed)
+            return;
+        if (autoUnblockCheck.Checked && blocked.Count > 0 && gameSeenRunning)
+            return;
+        if (analyzerWindow != null && analyzerWindow.TestRunning)
+            return;
+        updateOffered = true;
+        string notes = UpdateFeed.Summary(availableUpdate.Notes);
+        DialogResult answer = Ask("Version " + availableUpdate.VersionText + " of " + AppInfo.Name + " is out (you have " + AppInfo.Version + ").\n\n"
+                                  + (notes.Length > 0 ? "What's new:\n" + notes + "\n\n" : "")
+                                  + "Update now? The app restarts by itself in a few seconds"
+                                  + (blocked.Count > 0 ? ", and your blocks stay on." : "."),
+                                  MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+        if (answer == DialogResult.Yes)
+            BeginInvoke(new Action(StartUpdateFromQuestion));
+        else
+            Log("The Update button stays at the top of the side panel for when you want it.");
+    }
+
+    async void StartUpdateFromQuestion() => await InstallUpdateAsync();
+
+    // Downloads and checks the new exe, puts it in place, starts it and closes this copy. The new copy waits for
+    // this one to close, takes over the blocks as they are, and deletes the old file.
+    async Task InstallUpdateAsync()
+    {
+        ReleaseInfo release = availableUpdate;
+        if (updating || release == null || IsDisposed)
+            return;
+        if (IsGameRunning())
+        {
+            ShowInfo("Update", "Close Deadlock first: updating restarts this app, and it's better not to during a match.");
+            return;
+        }
+        if (Busy || changingRules)
+        {
+            ShowInfo("Update", "Wait for the current change to finish, then click Update again.");
+            return;
+        }
+
+        updating = true;
+        updateButton.Enabled = false;
+        updateButton.Text = "Downloading…";
+        Log("Downloading version " + release.VersionText + " from GitHub…");
+        string exe = Application.ExecutablePath;
+        string folder = Path.GetDirectoryName(exe);
+        UpdatePlan plan = null;
+        try
+        {
+            string downloaded = await Task.Run(() => updater.Download(release, folder, percent => SetUpdateProgress(percent)));
+            Log("Downloaded " + release.ExeName + ": its SHA-256 matches the published one and it's " + AppInfo.Name + " " + release.VersionText + ".");
+            plan = UpdateInstaller.Plan(exe, release.Version);
+            UpdateInstaller.Install(plan, downloaded);
+            int pid;
+            using (Process self = Process.GetCurrentProcess())
+                pid = self.Id;
+            var start = new ProcessStartInfo(plan.NewExe, UpdateHandover.Arguments(plan.ToDeleteLater, pid, AppInfo.Version))
+            {
+                UseShellExecute = false,
+                WorkingDirectory = folder,
+            };
+            // An antivirus often scans a new exe the moment it appears and holds it for a second or two.
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    Process.Start(start)?.Dispose();
+                    break;
+                }
+                catch (Exception) when (attempt < 5)
+                {
+                    await Task.Delay(1000);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            string why = ex is WebException ? "The download failed: " + DescribeUpdateError(ex) : LogText.OneLine(ex.Message);
+            if (plan != null)
+            {
+                try
+                {
+                    UpdateInstaller.Rollback(plan);
+                }
+                catch (Exception rollbackError)
+                {
+                    Log("Couldn't put the old version back in place: " + rollbackError.Message);
+                }
+            }
+            updating = false;
+            if (!IsDisposed)
+            {
+                updateButton.Enabled = true;
+                updateButton.Text = "Update to " + release.VersionText;
+                ShowError("Couldn't update", why + "\n\nNothing was changed. You can try again, or download it yourself from " + UpdateFeed.ReleasesPage);
+            }
+            return;
+        }
+
+        Log("Restarting into version " + release.VersionText + (blocked.Count > 0 ? "; the blocks stay on." : "."));
+        closeConfirmed = true;   // no "remove blocks?" question: the new version takes them over
+        Close();
+    }
+
+    void SetUpdateProgress(int percent)
+    {
+        if (IsDisposed)
+            return;
+        try
+        {
+            BeginInvoke(new Action(() =>
+            {
+                if (!IsDisposed && updating)
+                    updateButton.Text = "Downloading… " + percent.ToString(CultureInfo.InvariantCulture) + "%";
+            }));
+        }
+        catch (InvalidOperationException)
+        {
+            // window closing
+        }
+    }
+
+    // This copy was started by the previous version's update: say so, and remove the old version's file.
+    async Task FinishUpdateAsync()
+    {
+        Log("Updated from " + handover.FromVersion + " to " + AppInfo.Version + "."
+            + (blocked.Count > 0 ? " Kept " + Plural(blocked.Count, "block") + " from before the update." : ""));
+        string exe = Application.ExecutablePath;
+        string problem = await Task.Run(() => handover.DeleteOldExe(exe));
+        Log(problem == null
+            ? "Removed the old version's file (" + Path.GetFileName(handover.OldExe) + ")."
+            : "Couldn't remove the old version's file " + handover.OldExe + ": " + problem + " It's safe to delete it yourself.");
+    }
+
+    // Partial downloads from an update that was interrupted, and the previous version's ".old" copy if an
+    // update couldn't delete it.
+    void RemoveLeftoverDownloads()
+    {
+        var leftovers = UpdateInstaller.LeftoverDownloads(Path.GetDirectoryName(Application.ExecutablePath));
+        if (handover == null && File.Exists(Application.ExecutablePath + ".old"))
+            leftovers.Add(Application.ExecutablePath + ".old");
+        foreach (string part in leftovers)
+        {
+            try
+            {
+                File.Delete(part);
+                Log("Removed an unfinished update download: " + Path.GetFileName(part) + ".");
+            }
+            catch (Exception)
+            {
+                // still in use; next start
+            }
+        }
     }
 
     // ---------------------------------------------------------------- helpers
@@ -1459,6 +1987,7 @@ sealed class MainForm : Form
         pingTimer.Stop();
         gameTimer.Stop();
         DialogResult answer = DialogResult.None;
+        dialogDepth++;
         try
         {
             answer = MessageBox.Show(this, text, AppInfo.Name, buttons, icon, defaultButton);
@@ -1466,6 +1995,7 @@ sealed class MainForm : Form
         }
         finally
         {
+            dialogDepth--;
             Log("Asked \"" + LogText.OneLine(text.Split('\n')[0]) + "\": " + answer + ".");
             if (!IsDisposed)
             {
@@ -1480,13 +2010,17 @@ sealed class MainForm : Form
     void ShowError(string title, string message)
     {
         Log("Error shown: " + title + ". " + LogText.OneLine(message));
-        MessageBox.Show(this, message, AppInfo.Name + ": " + title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        dialogDepth++;
+        try { MessageBox.Show(this, message, AppInfo.Name + ": " + title, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        finally { dialogDepth--; }
     }
 
     void ShowInfo(string title, string message)
     {
         Log("Message shown: " + title + ". " + LogText.OneLine(message));
-        MessageBox.Show(this, message, AppInfo.Name + ": " + title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+        dialogDepth++;
+        try { MessageBox.Show(this, message, AppInfo.Name + ": " + title, MessageBoxButtons.OK, MessageBoxIcon.Information); }
+        finally { dialogDepth--; }
     }
 
     void SaveSettings()
@@ -1510,6 +2044,21 @@ sealed class MainForm : Form
                 Log("Couldn't check whether Deadlock is running: " + ex.Message);
             loggedGameProbeError = ex.Message;
             return false;
+        }
+    }
+
+    int[] GameProcessIds()
+    {
+        try
+        {
+            return gameProbe.DeadlockProcessIds() ?? new int[0];
+        }
+        catch (Exception ex)
+        {
+            if (ex.Message != loggedGameProbeError)
+                Log("Couldn't check whether Deadlock is running: " + ex.Message);
+            loggedGameProbeError = ex.Message;
+            return new int[0];
         }
     }
 

@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Checks that only work on a real Windows PC with admin rights: Windows Firewall rules, Live route's event
+    tracing, ICMP ping and traceroute, and the updater's file swap. GitHub Actions runs it on windows-latest
+    for every push; see .github/workflows/build.yml.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <AssemblyName>DeadlockServerBlocker.WindowsTests</AssemblyName>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../../src/*.cs" Exclude="../../src/Program.cs" />
+    <Compile Include="WindowsTests.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Web.Extensions" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+</Project>
