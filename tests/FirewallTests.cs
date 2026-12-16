@@ -33,6 +33,9 @@ static class FirewallTests
 
     static Exception AccessDenied() => new UnauthorizedAccessException("Access is denied.");
 
+    // What Windows answered on GitHub's machine when asked to switch off a rule it couldn't delete.
+    static Exception AlreadyExists() => new COMException("Cannot create a file when that file already exists.", unchecked((int)0x800700B7));
+
     static RuleRemoval Remove(ScriptedStore store, List<string> log) => RuleRemover.RemoveAll(store, Name, "ams", log.Add);
 
     static void Removal()
@@ -75,6 +78,16 @@ static class FirewallTests
         Check("stuck rule that stays: the log says it's off and a restart clears it",
               log.Any(l => l.Contains("Turned off the rule \"" + Name + "\"") && l.Contains("restart")), string.Join(" | ", log));
 
+        // What GitHub's Windows machine does: switching the rule off fails, but Windows saves the rule again, so it can be deleted.
+        log.Clear();
+        var resaves = new ScriptedStore();
+        resaves.Add(Name, stuck: true, turnOffResaves: true);
+        RuleRemoval resaved = Remove(resaves, log);
+        Check("stuck rule, turn-off fails but re-saves: deleted", resaved == RuleRemoval.Deleted && resaves.Rules.Count == 0, resaved.ToString());
+        Check("stuck rule, turn-off fails but re-saves: logged",
+              log.Any(l => l.StartsWith("Windows wouldn't turn the rule \"" + Name + "\" off either: Cannot create a file when that file already exists (0x800700B7)."))
+              && log.Last() == "Deleting the rule \"" + Name + "\" worked this time.", string.Join(" | ", log));
+
         // A second rule with the same name behind the stuck one must not keep blocking.
         var hidden = new ScriptedStore();
         hidden.Add(Name, stuck: true, stuckWhenOff: true);
@@ -109,6 +122,15 @@ static class FirewallTests
             Check("can't turn off: message says which step and rule",
                   hardError.Message == "Turning off the rule \"" + Name + "\" failed: The system cannot find the file specified (0x80070002)", hardError.Message);
         }
+
+        var refused = new ScriptedStore();
+        refused.Add(Name, stuck: true, stuckWhenOff: true, turnOffRefused: true);
+        FirewallException refusedError = Catch(() => Remove(refused, log));
+        Check("turn-off refused and still stuck: error with Windows' code", refusedError != null && refusedError.Step == FirewallStep.TurnOff
+              && refusedError.HResult == unchecked((int)0x800700B7)
+              && refusedError.Message == "Turning off the rule \"" + Name + "\" failed: Cannot create a file when that file already exists (0x800700B7)",
+              refusedError?.Message);
+        Check("turn-off refused: deleting was tried once more", refused.Calls.Count(c => c == "delete") == 3, string.Join(",", refused.Calls));
 
         var denied = new ScriptedStore { DeleteError = AccessDenied() };
         denied.Add(Name);
@@ -218,6 +240,14 @@ static class FirewallTests
               + "Windows said: the rule doesn't exist, even though it still lists it (0x80070002).\n\n"
               + "Windows Firewall seems to be stuck. Restarting the PC clears it. Then click Unblock all again.",
               stuck?.Text);
+
+        var turnOffRefused = new RuleChangeReport();
+        turnOffRefused.Failed.Add(Failure("ams", RuleChange.Unblock, new FirewallException(FirewallStep.TurnOff, "ams", Name, AlreadyExists())));
+        UserMessage refusedMessage = RuleMessages.After(turnOffRefused, Label);
+        Check("message: a rule that couldn't be turned off reads as a stuck firewall", refusedMessage != null && refusedMessage.Text ==
+              "Windows Firewall wouldn't remove the block on Amsterdam, so it's still blocked.\n\n"
+              + "Windows said: the rule doesn't exist, even though it still lists it, and it couldn't be turned off (0x800700B7).\n\n"
+              + "Windows Firewall seems to be stuck. Restarting the PC clears it. Then click Unblock all again.", refusedMessage?.Text);
 
         var allStuck = new RuleChangeReport();
         foreach (string code in new[] { "ams", "fra", "lhr", "mad", "par" })
@@ -370,6 +400,8 @@ static class FirewallTests
             public bool Stuck;          // deleting says "doesn't exist" while it's on
             public bool StuckWhenOff;   // ... and still once it's off
             public bool CantTurnOff;    // switching it off says "doesn't exist" too
+            public bool TurnOffResaves; // switching it off fails with "already exists" but saves the rule again (GitHub's Windows)
+            public bool TurnOffRefused; // switching it off fails with "already exists", and nothing changes
         }
 
         public readonly List<Rule> Rules = new List<Rule>();
@@ -381,8 +413,10 @@ static class FirewallTests
         public bool VanishOnTurnOff;
         public int Reopens;
 
-        public void Add(string name, bool stuck = false, bool stuckWhenOff = false, bool cantTurnOff = false) =>
-            Rules.Add(new Rule { Name = name, Stuck = stuck, StuckWhenOff = stuckWhenOff, CantTurnOff = cantTurnOff });
+        public void Add(string name, bool stuck = false, bool stuckWhenOff = false, bool cantTurnOff = false,
+                        bool turnOffResaves = false, bool turnOffRefused = false) =>
+            Rules.Add(new Rule { Name = name, Stuck = stuck, StuckWhenOff = stuckWhenOff, CantTurnOff = cantTurnOff,
+                                 TurnOffResaves = turnOffResaves, TurnOffRefused = turnOffRefused });
 
         Rule First(string name) => Rules.FirstOrDefault(r => r.Name == name);
 
@@ -417,6 +451,14 @@ static class FirewallTests
             }
             if (matches.Count == 0 || matches.Any(r => r.CantTurnOff))
                 throw NotFound();
+            if (matches.Any(r => r.TurnOffResaves))
+            {
+                foreach (Rule rule in matches)
+                    rule.Stuck = false;
+                throw new TargetInvocationException(AlreadyExists());
+            }
+            if (matches.Any(r => r.TurnOffRefused))
+                throw new TargetInvocationException(AlreadyExists());
             foreach (Rule rule in matches)
                 rule.Enabled = false;
             return matches.Count;

@@ -179,6 +179,8 @@ static class RuleMessages
     {
         if (Com.IsNotFound(ex))
             return "the rule doesn't exist, even though it still lists it (0x80070002)";
+        if (IsTurnOffFailure(ex))
+            return "the rule doesn't exist, even though it still lists it, and it couldn't be turned off (0x" + Com.Unwrap(ex).HResult.ToString("X8") + ")";
         if (IsAccessDenied(ex))
             return "access denied (0x80070005)";
         Exception inner = Com.Unwrap(ex);
@@ -256,7 +258,7 @@ static class RuleMessages
             return "This happens when Windows Firewall gets stuck. Restarting the PC clears it, and the app deletes the turned-off "
                    + (turnedOff == 1 ? "rule" : "rules") + " the next time it starts.";
         }
-        if (report.Failed.Any(f => Com.IsNotFound(f.Error)))
+        if (report.Failed.Any(f => Com.IsNotFound(f.Error) || IsTurnOffFailure(f.Error)))
         {
             string then;
             int blockFailures = report.Failed.Count(f => f.Change == RuleChange.Block);
@@ -290,6 +292,11 @@ static class RuleMessages
             default: return "Couldn't update every block";
         }
     }
+
+    // Turning a rule off is only tried after Windows refused to delete a rule it still lists, so whatever the
+    // error, a failure there means Windows Firewall is stuck.
+    static bool IsTurnOffFailure(Exception ex) =>
+        Com.Unwrap(ex) is FirewallException firewallError && firewallError.Step == FirewallStep.TurnOff && !IsAccessDenied(ex);
 
     static bool IsAccessDenied(Exception ex) =>
         unchecked((uint)Com.Unwrap(ex).HResult) == 0x80070005 || Com.Unwrap(ex) is UnauthorizedAccessException;

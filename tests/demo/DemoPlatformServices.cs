@@ -30,8 +30,12 @@ sealed class FakeFirewall : IFirewall
     readonly HashSet<string> off = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // rules switched off
 
     // DSB_DEMO_STUCK=ams,par: Windows won't delete those rules (0x80070002), but they can be switched off.
-    // DSB_DEMO_STUCK_HARD=lhr: they can't be switched off either, like the PC in the 1.6.0 report before its restart.
+    // DSB_DEMO_STUCK_RESAVES=ams: switching off fails (0x800700B7) but saves the rule again, so the next delete works.
+    //   That's what GitHub's Windows machine did with a rule whose saved copy was gone.
+    // DSB_DEMO_STUCK_HARD=lhr: switching off fails and nothing helps, like the PC in the 1.6.0 report before its restart.
     readonly HashSet<string> stuck = CodesFrom("DSB_DEMO_STUCK");
+    readonly HashSet<string> stuckResaves = CodesFrom("DSB_DEMO_STUCK_RESAVES");
+    readonly HashSet<string> resaved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     readonly HashSet<string> stuckHard = CodesFrom("DSB_DEMO_STUCK_HARD");
     Action<string> log = delegate { };
 
@@ -130,6 +134,10 @@ sealed class FakeFirewall : IFirewall
     // Windows' answer when it can't find a rule: HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND).
     static Exception NotFound() => new FileNotFoundException("The system cannot find the file specified. (Exception from HRESULT: 0x80070002)");
 
+    // Windows' answer when asked to switch off a rule it can't delete: HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS).
+    static Exception AlreadyExists() =>
+        new System.Runtime.InteropServices.COMException("Cannot create a file when that file already exists.", unchecked((int)0x800700B7));
+
     sealed class DemoRuleStore : IRuleStore
     {
         readonly FakeFirewall owner;
@@ -151,7 +159,8 @@ sealed class FakeFirewall : IFirewall
         {
             lock (owner.rules)
             {
-                if (owner.stuck.Contains(code) || owner.stuckHard.Contains(code))
+                if (owner.stuck.Contains(code) || owner.stuckHard.Contains(code)
+                    || owner.stuckResaves.Contains(code) && !owner.resaved.Contains(code))
                     throw NotFound();
                 if (!owner.rules.Remove(code) && !owner.off.Remove(code))
                     throw NotFound();
@@ -163,7 +172,12 @@ sealed class FakeFirewall : IFirewall
             lock (owner.rules)
             {
                 if (owner.stuckHard.Contains(code))
-                    throw NotFound();
+                    throw AlreadyExists();
+                if (owner.stuckResaves.Contains(code))
+                {
+                    owner.resaved.Add(code);
+                    throw AlreadyExists();
+                }
                 owner.rules.Remove(code);
                 owner.off.Add(code);
                 return 1;

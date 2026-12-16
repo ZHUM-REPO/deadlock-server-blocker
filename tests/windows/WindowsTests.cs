@@ -269,7 +269,7 @@ static class WindowsTests
             {
                 Check("app noticed the stuck rule", removal != RuleRemoval.NotThere, removal.ToString());
                 Annotate("notice", removal == RuleRemoval.Deleted
-                    ? "The app unblocked the stuck rule: turning it off let Windows delete it."
+                    ? "The app unblocked the stuck rule and Windows deleted it (see the app's log lines above for the steps)."
                     : "The app unblocked the stuck rule by turning it off; Windows still won't delete it until a restart.");
             }
 

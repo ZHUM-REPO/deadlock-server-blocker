@@ -70,11 +70,13 @@ interface IRuleStore
     void Reopen();                 // a fresh connection to the firewall
 }
 
-// Deletes every rule with one name. On one PC Windows kept listing a rule but said it didn't exist
-// whenever the app deleted it (HRESULT 0x80070002), until the PC was restarted. Windows' firewall service keeps
-// its rules in memory and on disk, and a delete has to remove both, so the two copies had most likely fallen out
-// of step. When that happens this asks again over a fresh connection, then switches the rule off so the location
-// is unblocked anyway, then tries deleting once more, since saving the rule again can be enough to let it go.
+// Deletes every rule with one name. On one PC Windows kept listing a rule but said it didn't exist whenever the
+// app deleted it (HRESULT 0x80070002), until the PC was restarted. GitHub's Windows check recreates that by removing
+// a rule's saved copy from the registry while Windows' firewall service still has the rule loaded: Windows then
+// lists the rule but can't delete it. Asking Windows to switch such a rule off makes it save the rule again, even
+// when the switch itself fails (0x800700B7 there), and after that the delete works. So when Windows refuses, this
+// asks again over a fresh connection, then asks for the rule to be switched off, then deletes once more. If the
+// rule is off but still won't go, it stays off: the location is unblocked anyway.
 static class RuleRemover
 {
     // Rule names aren't unique in Windows Firewall, so deleting repeats until none is left.
@@ -105,17 +107,30 @@ static class RuleRemover
             }
 
             log("Windows still won't delete the rule \"" + name + "\". Turning it off instead, so it doesn't block anything.");
-            int? count = TurnOff(store, name, code);
-            if (count == null)
+            int count = 0;
+            Exception turnOffError = null;
+            try
             {
-                log("The rule \"" + name + "\" is gone now.");
+                count = store.TurnOffAll(name);
+            }
+            catch (Exception ex)
+            {
+                if (Com.IsNotFound(ex) && !Exists(store, name, code))
+                {
+                    log("The rule \"" + name + "\" is gone now.");
+                    return RuleRemoval.Deleted;
+                }
+                turnOffError = Com.Unwrap(ex);
+                log("Windows wouldn't turn the rule \"" + name + "\" off either: " + Com.Describe(turnOffError) + ". Deleting it once more.");
+            }
+
+            if (DeleteAgain(store, name, code))
+            {
+                log("Deleting the rule \"" + name + "\" worked " + (turnOffError == null ? "after turning it off." : "this time."));
                 return RuleRemoval.Deleted;
             }
-            if (DeleteAfterTurningOff(store, name, code))
-            {
-                log("Deleting the rule \"" + name + "\" worked after turning it off.");
-                return RuleRemoval.Deleted;
-            }
+            if (turnOffError != null)
+                throw new FirewallException(FirewallStep.TurnOff, code, name, turnOffError);
             log(count == 1
                 ? "Turned off the rule \"" + name + "\". Windows should let go of it after a restart."
                 : "Turned off " + count + " rules named \"" + name + "\". Windows should let go of them after a restart.");
@@ -125,7 +140,7 @@ static class RuleRemover
     }
 
     // True when no rule with the name is left; false when Windows refuses again with "doesn't exist".
-    static bool DeleteAfterTurningOff(IRuleStore store, string name, string code)
+    static bool DeleteAgain(IRuleStore store, string name, string code)
     {
         for (int i = 0; i < MaxDeletes; i++)
         {
@@ -177,21 +192,6 @@ static class RuleRemover
         catch (Exception ex)
         {
             throw new FirewallException(FirewallStep.Open, code, name, ex);
-        }
-    }
-
-    // How many rules were switched off; null when the rule turned out to be gone after all.
-    static int? TurnOff(IRuleStore store, string name, string code)
-    {
-        try
-        {
-            return store.TurnOffAll(name);
-        }
-        catch (Exception ex)
-        {
-            if (Com.IsNotFound(ex) && !Exists(store, name, code))
-                return null;
-            throw new FirewallException(FirewallStep.TurnOff, code, name, ex);
         }
     }
 }
