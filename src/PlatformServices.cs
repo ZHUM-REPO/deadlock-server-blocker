@@ -38,6 +38,12 @@ static class PlatformServices
     public static IProber CreateProber() => new IcmpProber();
     public static ILoadGenerator CreateLoadGenerator() => new CloudflareLoad("DeadlockServerBlocker/" + AppInfo.Version);
 
+    // How long nobody must have used the app before a new version installs itself.
+    public static TimeSpan AutoUpdateIdle => TimeSpan.FromMinutes(1);
+
+    // The real app asks GitHub; tests/demo swaps in a pretend release.
+    public static void ConfigureUpdater(SelfUpdater updater) { }
+
     // For the report, e.g. "Windows 11 23H2 (build 22631.4460), 64-bit, .NET Framework 4.8.1 (release 533325)".
     public static string DescribeSystem()
     {

@@ -22,6 +22,34 @@ static class PlatformServices
     public static IProber CreateProber() => new FakeProber();
     public static ILoadGenerator CreateLoadGenerator() => new FakeLoad();
     public static string DescribeSystem() => "Linux demo build (Mono), fake firewall";
+
+    // DSB_DEMO_IDLE_SECONDS=5 lets an automatic update start after 5 idle seconds instead of a minute.
+    public static TimeSpan AutoUpdateIdle =>
+        TimeSpan.FromSeconds(int.TryParse(Environment.GetEnvironmentVariable("DSB_DEMO_IDLE_SECONDS"), out int seconds) ? seconds : 60);
+
+    // DSB_DEMO_UPDATE=1.99.0 pretends GitHub has that version. Its download always fails, so the demo never
+    // replaces anything; what's shown is how the app finds, waits for and starts an update, and how it takes a failure.
+    public static void ConfigureUpdater(SelfUpdater updater)
+    {
+        string version = Environment.GetEnvironmentVariable("DSB_DEMO_UPDATE");
+        if (string.IsNullOrEmpty(version))
+            return;
+        string exe = "DeadlockServerBlocker-" + version + ".exe";
+        string download = "https://github.com/" + UpdateFeed.Repository + "/releases/download/v" + version + "/";
+        updater.GetText = url => url == UpdateFeed.LatestReleaseApi
+            ? "{\"tag_name\": \"v" + version + "\", \"draft\": false, \"prerelease\": false, "
+              + "\"body\": \"- **Demo release.** Nothing changes.\\n- A second line.\", "
+              + "\"html_url\": \"https://github.com/" + UpdateFeed.Repository + "/releases/tag/v" + version + "\", "
+              + "\"assets\": [{\"name\": \"" + exe + "\", \"browser_download_url\": \"" + download + exe + "\", \"size\": 350000}, "
+              + "{\"name\": \"" + exe + ".sha256\", \"browser_download_url\": \"" + download + exe + ".sha256\", \"size\": 100}]}"
+            : new string('0', 64) + "  " + exe;
+        updater.DownloadFile = (url, path, percent) =>
+        {
+            percent?.Invoke(40);
+            Thread.Sleep(500);
+            throw new WebException("The demo can't download anything.");
+        };
+    }
 }
 
 sealed class FakeFirewall : IFirewall

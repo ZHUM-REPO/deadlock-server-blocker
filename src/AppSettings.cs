@@ -9,6 +9,9 @@ sealed class AppSettings
 {
     public bool AutoUnblock { get; set; } = true;
 
+    // 1.11.0: install new versions without asking, once Deadlock is closed and the app isn't in use.
+    public bool AutoUpdate { get; set; } = true;
+
     // Every location this app has ever blocked; used to find its rules by name if listing them fails.
     public HashSet<string> KnownCodes { get; } = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -22,30 +25,8 @@ sealed class AppSettings
         var settings = new AppSettings();
         try
         {
-            if (!File.Exists(FilePath))
-                return settings;
-
-            foreach (string line in File.ReadAllLines(FilePath))
-            {
-                int eq = line.IndexOf('=');
-                if (eq <= 0)
-                    continue;
-
-                string key = line.Substring(0, eq).Trim();
-                string value = line.Substring(eq + 1).Trim();
-                if (key == "autoUnblock")
-                {
-                    settings.AutoUnblock = !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
-                }
-                else if (key == "knownCodes")
-                {
-                    foreach (string code in value.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        if (SdrConfigParser.IsSafeCode(code.Trim()))
-                            settings.KnownCodes.Add(code.Trim());
-                    }
-                }
-            }
+            if (File.Exists(FilePath))
+                settings.Read(File.ReadAllLines(FilePath));
         }
         catch (Exception ex)
         {
@@ -54,16 +35,49 @@ sealed class AppSettings
         return settings;
     }
 
+    // Unknown keys are skipped, so older and newer versions can share the file.
+    public void Read(IEnumerable<string> lines)
+    {
+        foreach (string line in lines)
+        {
+            int eq = line.IndexOf('=');
+            if (eq <= 0)
+                continue;
+
+            string key = line.Substring(0, eq).Trim();
+            string value = line.Substring(eq + 1).Trim();
+            if (key == "autoUnblock")
+            {
+                AutoUnblock = !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (key == "autoUpdate")
+            {
+                AutoUpdate = !string.Equals(value, "false", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (key == "knownCodes")
+            {
+                foreach (string code in value.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (SdrConfigParser.IsSafeCode(code.Trim()))
+                        KnownCodes.Add(code.Trim());
+                }
+            }
+        }
+    }
+
+    public string[] Lines() => new[]
+    {
+        "autoUnblock=" + (AutoUnblock ? "true" : "false"),
+        "autoUpdate=" + (AutoUpdate ? "true" : "false"),
+        "knownCodes=" + string.Join(",", KnownCodes.OrderBy(c => c, StringComparer.Ordinal))
+    };
+
     public bool Save(out string problem)
     {
         problem = null;
         try
         {
-            File.WriteAllLines(FilePath, new[]
-            {
-                "autoUnblock=" + (AutoUnblock ? "true" : "false"),
-                "knownCodes=" + string.Join(",", KnownCodes.OrderBy(c => c, StringComparer.Ordinal))
-            });
+            File.WriteAllLines(FilePath, Lines());
             return true;
         }
         catch (Exception ex)

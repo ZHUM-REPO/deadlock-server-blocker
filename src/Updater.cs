@@ -325,12 +325,15 @@ static class UpdateInstaller
 sealed class UpdateHandover
 {
     public const string Flag = "--after-update";
+    public const string MinimizedFlag = "--minimized";   // 1.11.0: an automatic update while the window was out of sight
     public string OldExe;
     public int OldProcessId;
     public string FromVersion;
+    public bool StartMinimized;
 
-    public static string Arguments(string oldExe, int processId, string fromVersion) =>
-        Flag + " \"" + oldExe + "\" " + processId.ToString(CultureInfo.InvariantCulture) + " " + fromVersion;
+    // 1.9.0 and 1.10.0 pass only the first three values, so the flag after them stays optional.
+    public static string Arguments(string oldExe, int processId, string fromVersion, bool minimized = false) =>
+        Flag + " \"" + oldExe + "\" " + processId.ToString(CultureInfo.InvariantCulture) + " " + fromVersion + (minimized ? " " + MinimizedFlag : "");
 
     public static UpdateHandover Parse(string[] args)
     {
@@ -344,7 +347,11 @@ sealed class UpdateHandover
         string oldExe = args[i + 1];
         if (string.IsNullOrWhiteSpace(oldExe) || !Path.IsPathRooted(oldExe))
             return null;
-        return new UpdateHandover { OldExe = oldExe, OldProcessId = pid, FromVersion = args[i + 3] };
+        return new UpdateHandover
+        {
+            OldExe = oldExe, OldProcessId = pid, FromVersion = args[i + 3],
+            StartMinimized = Array.IndexOf(args, MinimizedFlag, i + 4) >= 0
+        };
     }
 
     // The old version closes right after starting this one; wait for it so the two never run at once.
@@ -441,5 +448,69 @@ static class Http
         request.UserAgent = "DeadlockServerBlocker/" + AppInfo.Version;
         request.AllowAutoRedirect = true;   // release files redirect to GitHub's download servers
         return request;
+    }
+}
+
+// The new version's release notes, left in the data folder by the update so the restarted app can show what's new.
+sealed class UpdateNoteData
+{
+    public bool Automatic;
+    public string Notes;
+}
+
+static class UpdateNotes
+{
+    public const string FileName = "update-notes.txt";
+
+    public static void Save(string folder, Version version, bool automatic, string notes)
+    {
+        File.WriteAllText(Path.Combine(folder, FileName),
+                          "version=" + VersionNumbers.Format(version) + "\nautomatic=" + (automatic ? "true" : "false") + "\n\n" + (notes ?? ""),
+                          new UTF8Encoding(false));
+    }
+
+    // The notes left for `version`, or null when there are none for it. The file is removed either way, so
+    // notes never show up for the wrong version.
+    public static UpdateNoteData Take(string folder, Version version)
+    {
+        string path = Path.Combine(folder, FileName);
+        if (!File.Exists(path))
+            return null;
+        string text;
+        try
+        {
+            text = File.ReadAllText(path).Replace("\r\n", "\n");
+        }
+        finally
+        {
+            Discard(folder);
+        }
+
+        int split = text.IndexOf("\n\n", StringComparison.Ordinal);
+        string header = split < 0 ? text : text.Substring(0, split);
+        string savedVersion = null;
+        bool automatic = false;
+        foreach (string line in header.Split('\n'))
+        {
+            if (line.StartsWith("version=", StringComparison.Ordinal))
+                savedVersion = line.Substring("version=".Length).Trim();
+            else if (line.StartsWith("automatic=", StringComparison.Ordinal))
+                automatic = line.Substring("automatic=".Length).Trim() == "true";
+        }
+        if (!VersionNumbers.TryParse(savedVersion, out Version saved) || saved != version)
+            return null;
+        return new UpdateNoteData { Automatic = automatic, Notes = split < 0 ? "" : text.Substring(split + 2) };
+    }
+
+    public static void Discard(string folder)
+    {
+        try
+        {
+            File.Delete(Path.Combine(folder, FileName));
+        }
+        catch (Exception)
+        {
+            // gone already, or removed next time
+        }
     }
 }

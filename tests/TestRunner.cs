@@ -193,6 +193,7 @@ static class TestRunner
         AnalyzerTests.Run(Check);
         UpdaterTests.Run(Check);
         FirewallTests.Run(Check);
+        AutoUpdateTests.Run(Check);
 
         Console.WriteLine();
         Console.WriteLine(passed + " passed, " + Failures.Count + " failed");

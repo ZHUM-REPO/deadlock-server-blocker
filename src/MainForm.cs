@@ -69,6 +69,10 @@ sealed class MainForm : Form, IAnalyzerHost
     bool updating;
     bool loggedUpToDate;
     string loggedUpdateProblem;
+    bool autoUpdateFailed;      // the automatic try failed this session: it waits for a click on Update or the next start
+    string loggedUpdateWait;    // why the automatic update is waiting, as logged last
+    string whatsNew;            // after an update: the new version's notes, behind the button at the top
+    readonly UserActivity activity = new UserActivity(() => DateTime.UtcNow, () => Cursor.Position);
 
     Label sourceLabel;
     Label firewallLabel;
@@ -87,6 +91,7 @@ sealed class MainForm : Form, IAnalyzerHost
     Button analyzerButton;
     Button updateButton;
     CheckBox autoUnblockCheck;
+    CheckBox autoUpdateCheck;
     ContextMenuStrip rowMenu;
     ToolStripMenuItem traceMenuItem;
     ToolStripMenuItem copyAddressMenuItem;
@@ -119,8 +124,12 @@ sealed class MainForm : Form, IAnalyzerHost
         this.configService = configService;
         this.settings = settings;
         this.handover = handover;
+        PlatformServices.ConfigureUpdater(updater);
         BuildUi();
         analyzer = new ConnectionAnalyzer(this, udpSource, prober) { LoadFactory = loadFactory };
+        // An automatic update while the window was minimized or behind other windows doesn't pop it up.
+        if (handover != null && handover.StartMinimized)
+            WindowState = FormWindowState.Minimized;
     }
 
     // ---------------------------------------------------------------- layout
@@ -201,7 +210,14 @@ sealed class MainForm : Form, IAnalyzerHost
             half: true);
         analyzerButton = SideButton("Connection analyzer…",
             "Live route (which relay Deadlock uses right now), match graphs, the bufferbloat test, and your city for the Route column.");
-        updateButton = SideButton("Update", "Downloads the new version from GitHub, checks it, and restarts the app. Your blocks stay on.");
+        autoUpdateCheck = new CheckBox
+        {
+            Text = "Update automatically", AutoSize = false, Size = new Size(SideWidth, 24),
+            Checked = settings.AutoUpdate, Margin = new Padding(3, 6, 3, 2)
+        };
+        tips.SetToolTip(autoUpdateCheck, "Installs new versions from GitHub by itself once Deadlock is closed and nobody has used this window "
+                                         + "for a minute. Never during a match, and your blocks stay on. Untick to be asked first.");
+        updateButton = SideButton("Update", UpdateButtonTip);
         updateButton.UseVisualStyleBackColor = false;
         updateButton.BackColor = GoodColor;
         updateButton.ForeColor = Color.White;
@@ -223,7 +239,7 @@ sealed class MainForm : Form, IAnalyzerHost
         side.Controls.AddRange(new Control[]
         {
             updateButton, blockEuropeButton, applyButton, pendingLabel, ButtonPair(blockAllButton, unblockAllButton), autoUnblockCheck,
-            ButtonPair(refreshPingButton, reloadButton), ButtonPair(testButton, copyReportButton), analyzerButton, tip
+            ButtonPair(refreshPingButton, reloadButton), ButtonPair(testButton, copyReportButton), analyzerButton, autoUpdateCheck, tip
         });
 
         logBox = new TextBox
@@ -287,6 +303,8 @@ sealed class MainForm : Form, IAnalyzerHost
         analyzerButton.Click += OnAnalyzerClick;
         updateButton.Click += OnUpdateClick;
         autoUnblockCheck.CheckedChanged += OnAutoUnblockChanged;
+        autoUpdateCheck.CheckedChanged += OnAutoUpdateChanged;
+        Application.AddMessageFilter(activity);
         list.ItemChecked += OnItemChecked;
         list.MouseDown += OnListMouseDown;
         list.MouseMove += OnListMouseMove;
@@ -306,7 +324,7 @@ sealed class MainForm : Form, IAnalyzerHost
         ScaleColumnsForDpi();
         Log(AppInfo.Name + " " + AppInfo.Version + " started. Log file: " + FileLog.PathName);
         Log("System: " + SafeDescribeSystem() + ".");
-        Log("Settings: auto-unblock " + (settings.AutoUnblock ? "on" : "off") + ", "
+        Log("Settings: auto-unblock " + (settings.AutoUnblock ? "on" : "off") + ", automatic updates " + (settings.AutoUpdate ? "on" : "off") + ", "
             + Plural(settings.KnownCodes.Count, "remembered location code") + ".");
         if (settings.LoadProblem != null)
             Log("Couldn't read the saved settings, so the defaults are used: " + settings.LoadProblem);
@@ -421,6 +439,8 @@ sealed class MainForm : Form, IAnalyzerHost
         analyzerButton.Click -= OnAnalyzerClick;
         updateButton.Click -= OnUpdateClick;
         autoUnblockCheck.CheckedChanged -= OnAutoUnblockChanged;
+        autoUpdateCheck.CheckedChanged -= OnAutoUpdateChanged;
+        Application.RemoveMessageFilter(activity);
         list.ItemChecked -= OnItemChecked;
         list.MouseDown -= OnListMouseDown;
         list.MouseMove -= OnListMouseMove;
@@ -595,6 +615,17 @@ sealed class MainForm : Form, IAnalyzerHost
         SaveSettings();
         gameClosedPolls = 0;
         Log(autoUnblockCheck.Checked ? "Auto-unblock is on." : "Auto-unblock is off: blocks stay until you remove them.");
+    }
+
+    void OnAutoUpdateChanged(object sender, EventArgs e)
+    {
+        settings.AutoUpdate = autoUpdateCheck.Checked;
+        SaveSettings();
+        loggedUpdateWait = null;
+        Log(autoUpdateCheck.Checked
+            ? "Automatic updates are on: a new version installs itself once Deadlock is closed and the app hasn't been used for "
+              + AutoUpdatePolicy.Describe(PlatformServices.AutoUpdateIdle) + "."
+            : "Automatic updates are off: the app asks before installing a new version.");
     }
 
     // ---------------------------------------------------------------- operations
@@ -1045,7 +1076,7 @@ sealed class MainForm : Form, IAnalyzerHost
 
         if (!armed || running || !gameSeenRunning)
         {
-            MaybeOfferUpdate(running);
+            MaybeUpdate(running);
             return;
         }
         gameClosedPolls++;
@@ -1309,9 +1340,11 @@ sealed class MainForm : Form, IAnalyzerHost
         }
 
         data.Analyzer.AddRange(analyzer.ReportLines());
-        data.Analyzer.Add(availableUpdate != null ? "Update available: " + availableUpdate.VersionText
-                          : loggedUpdateProblem != null ? LogText.OneLine(loggedUpdateProblem)
-                          : loggedUpToDate ? "Updates: this is the latest version" : "Updates: not checked yet");
+        data.Analyzer.Add((availableUpdate != null ? "Update available: " + availableUpdate.VersionText
+                           + (autoUpdateCheck.Checked && loggedUpdateWait != null ? " (waiting: " + loggedUpdateWait + ")" : "")
+                           : loggedUpdateProblem != null ? LogText.OneLine(loggedUpdateProblem)
+                           : loggedUpToDate ? "Updates: this is the latest version" : "Updates: not checked yet")
+                          + " · automatic updates " + (autoUpdateCheck.Checked ? "on" : "off"));
         data.RecentLog.AddRange(recentLog);
         return DiagnosticsReport.Build(data, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
     }
@@ -1745,16 +1778,26 @@ sealed class MainForm : Form, IAnalyzerHost
 
     // ---------------------------------------------------------------- updates
 
+    const string UpdateButtonTip = "Downloads the new version from GitHub, checks it, and restarts the app. Your blocks stay on.";
+
     async void OnUpdateTimerTick(object sender, EventArgs e) => await CheckForUpdatesAsync();
 
     async void OnUpdateClick(object sender, EventArgs e)
     {
         Log("Clicked " + updateButton.Text + ".");
+        if (availableUpdate == null && whatsNew != null)
+        {
+            string notes = whatsNew;
+            whatsNew = null;
+            updateButton.Visible = false;
+            ShowInfo("What's new in " + AppInfo.Version, notes);
+            return;
+        }
         await InstallUpdateAsync();
     }
 
-    // Asks GitHub for the latest release. A newer one shows the Update button and, when nothing else is going
-    // on, the question. Problems are logged once and checked again in six hours.
+    // Asks GitHub for the latest release. A newer one shows the Update button, then installs itself when the app
+    // is idle (or, with automatic updates off, the app asks). Problems are logged once and checked again in six hours.
     async Task CheckForUpdatesAsync()
     {
         if (updating || IsDisposed)
@@ -1791,11 +1834,18 @@ sealed class MainForm : Form, IAnalyzerHost
         {
             availableUpdate = found;
             updateOffered = false;
+            autoUpdateFailed = false;   // a failed try was for an older version
+            whatsNew = null;
+            tips.SetToolTip(updateButton, UpdateButtonTip);
             updateButton.Text = "Update to " + found.VersionText;
+            updateButton.Enabled = true;
             updateButton.Visible = true;
-            Log("Version " + found.VersionText + " is available (this is " + AppInfo.Version + ").");
+            Log("Version " + found.VersionText + " is available (this is " + AppInfo.Version + ")."
+                + (autoUpdateCheck.Checked
+                    ? " It installs itself once Deadlock is closed and the app hasn't been used for " + AutoUpdatePolicy.Describe(PlatformServices.AutoUpdateIdle) + "."
+                    : ""));
         }
-        MaybeOfferUpdate(IsGameRunning());
+        MaybeUpdate(IsGameRunning());
     }
 
     static string DescribeUpdateError(Exception ex)
@@ -1809,6 +1859,54 @@ sealed class MainForm : Form, IAnalyzerHost
             return "GitHub answered " + (int)response.StatusCode + " " + response.StatusDescription + ".";
         }
         return LogText.OneLine(ex.GetBaseException().Message);
+    }
+
+    // Called every few seconds. With "Update automatically" ticked, a new version installs itself once nothing is
+    // going on and nobody has used the app for a minute; otherwise the app asks once.
+    void MaybeUpdate(bool gameRunning)
+    {
+        if (availableUpdate == null || IsDisposed)
+            return;
+        if (!autoUpdateCheck.Checked)
+        {
+            MaybeOfferUpdate(gameRunning);
+            return;
+        }
+
+        TimeSpan idle = activity.IdleFor;
+        string whyNot = AutoUpdatePolicy.WhyNot(new AutoUpdateState
+        {
+            Enabled = true,
+            UpdateAvailable = true,
+            Updating = updating,
+            FailedThisSession = autoUpdateFailed,
+            GameRunning = gameRunning,
+            AutoUnblockPending = autoUnblockCheck.Checked && blocked.Count > 0 && gameSeenRunning,
+            Busy = Busy || changingRules,
+            DialogOpen = dialogDepth > 0,
+            OtherWindowOpen = Application.OpenForms.Cast<Form>().Any(form => !ReferenceEquals(form, this) && form.Visible),
+            TestRunning = analyzerWindow != null && analyzerWindow.TestRunning,
+            IdleFor = idle
+        }, PlatformServices.AutoUpdateIdle);
+        if (whyNot != null)
+        {
+            // Logged when the reason changes, so the log shows why an update hasn't happened yet.
+            if (whyNot != loggedUpdateWait && !updating)
+                Log("The update to " + availableUpdate.VersionText + " is waiting: " + whyNot + ".");
+            loggedUpdateWait = whyNot;
+            return;
+        }
+        loggedUpdateWait = null;
+        Log("Installing " + availableUpdate.VersionText + " automatically: Deadlock is closed and the app hasn't been used for "
+            + AutoUpdatePolicy.Describe(idle) + ".");
+        updating = true;   // so the next poll can't start a second install before this one begins
+        BeginInvoke(new Action(StartAutomaticUpdate));
+    }
+
+    async void StartAutomaticUpdate()
+    {
+        updating = false;
+        await InstallUpdateAsync(automatic: true);
     }
 
     // Asks once per new version, only when nothing else is going on: not in a match, no other question open,
@@ -1837,23 +1935,32 @@ sealed class MainForm : Form, IAnalyzerHost
     async void StartUpdateFromQuestion() => await InstallUpdateAsync();
 
     // Downloads and checks the new exe, puts it in place, starts it and closes this copy. The new copy waits for
-    // this one to close, takes over the blocks as they are, and deletes the old file.
-    async Task InstallUpdateAsync()
+    // this one to close, takes over the blocks as they are, and deletes the old file. `automatic`: started by
+    // MaybeUpdate rather than a click, so nothing pops up, and a failure is only logged.
+    async Task InstallUpdateAsync(bool automatic = false)
     {
         ReleaseInfo release = availableUpdate;
         if (updating || release == null || IsDisposed)
             return;
         if (IsGameRunning())
         {
-            ShowInfo("Update", "Close Deadlock first: updating restarts this app, and it's better not to during a match.");
+            if (automatic)
+                Log("The automatic update stopped before it began: Deadlock started.");
+            else
+                ShowInfo("Update", "Close Deadlock first: updating restarts this app, and it's better not to during a match.");
             return;
         }
         if (Busy || changingRules)
         {
-            ShowInfo("Update", "Wait for the current change to finish, then click Update again.");
+            if (automatic)
+                Log("The automatic update stopped before it began: a change started.");
+            else
+                ShowInfo("Update", "Wait for the current change to finish, then click Update again.");
             return;
         }
 
+        // Out of sight (minimized, or another program in front): the new copy starts minimized too.
+        bool startMinimized = automatic && (WindowState == FormWindowState.Minimized || ActiveForm == null);
         updating = true;
         updateButton.Enabled = false;
         updateButton.Text = "Downloading…";
@@ -1867,10 +1974,18 @@ sealed class MainForm : Form, IAnalyzerHost
             Log("Downloaded " + release.ExeName + ": its SHA-256 matches the published one and it's " + AppInfo.Name + " " + release.VersionText + ".");
             plan = UpdateInstaller.Plan(exe, release.Version);
             UpdateInstaller.Install(plan, downloaded);
+            try
+            {
+                UpdateNotes.Save(AppInfo.DataDir, release.Version, automatic, release.Notes);
+            }
+            catch (Exception notesError)
+            {
+                Log("Couldn't keep the release notes for after the restart: " + notesError.Message);
+            }
             int pid;
             using (Process self = Process.GetCurrentProcess())
                 pid = self.Id;
-            var start = new ProcessStartInfo(plan.NewExe, UpdateHandover.Arguments(plan.ToDeleteLater, pid, AppInfo.Version))
+            var start = new ProcessStartInfo(plan.NewExe, UpdateHandover.Arguments(plan.ToDeleteLater, pid, AppInfo.Version, startMinimized))
             {
                 UseShellExecute = false,
                 WorkingDirectory = folder,
@@ -1892,6 +2007,7 @@ sealed class MainForm : Form, IAnalyzerHost
         catch (Exception ex)
         {
             string why = ex is WebException ? "The download failed: " + DescribeUpdateError(ex) : LogText.OneLine(ex.Message);
+            bool rolledBack = true;
             if (plan != null)
             {
                 try
@@ -1900,20 +2016,34 @@ sealed class MainForm : Form, IAnalyzerHost
                 }
                 catch (Exception rollbackError)
                 {
+                    rolledBack = false;
                     Log("Couldn't put the old version back in place: " + rollbackError.Message);
                 }
             }
+            UpdateNotes.Discard(AppInfo.DataDir);
             updating = false;
             if (!IsDisposed)
             {
                 updateButton.Enabled = true;
                 updateButton.Text = "Update to " + release.VersionText;
-                ShowError("Couldn't update", why + "\n\nNothing was changed. You can try again, or download it yourself from " + UpdateFeed.ReleasesPage);
+                if (automatic && rolledBack)
+                {
+                    // Nothing changed, so there's no need to interrupt: the log says what happened, and the button stays.
+                    autoUpdateFailed = true;
+                    Log("The automatic update to " + release.VersionText + " didn't work: " + why.TrimEnd('.') + ". Nothing was changed. "
+                        + "Click Update to try again; otherwise it tries again the next time the app starts.");
+                }
+                else
+                {
+                    ShowError("Couldn't update", why + "\n\n" + (rolledBack ? "Nothing was changed. " : "")
+                              + "You can try again, or download it yourself from " + UpdateFeed.ReleasesPage);
+                }
             }
             return;
         }
 
-        Log("Restarting into version " + release.VersionText + (blocked.Count > 0 ? "; the blocks stay on." : "."));
+        Log("Restarting into version " + release.VersionText + (blocked.Count > 0 ? "; the blocks stay on." : ".")
+            + (startMinimized ? " It starts minimized, as this window was out of sight." : ""));
         closeConfirmed = true;   // no "remove blocks?" question: the new version takes them over
         Close();
     }
@@ -1936,11 +2066,33 @@ sealed class MainForm : Form, IAnalyzerHost
         }
     }
 
-    // This copy was started by the previous version's update: say so, and remove the old version's file.
+    // This copy was started by the previous version's update: say so, show what's new, and remove the old version's file.
     async Task FinishUpdateAsync()
     {
-        Log("Updated from " + handover.FromVersion + " to " + AppInfo.Version + "."
+        UpdateNoteData notes = null;
+        try
+        {
+            if (VersionNumbers.TryParse(AppInfo.Version, out Version current))
+                notes = UpdateNotes.Take(AppInfo.DataDir, current);
+        }
+        catch (Exception ex)
+        {
+            Log("Couldn't read the release notes the update left: " + ex.Message);
+        }
+        Log("Updated " + (notes != null && notes.Automatic ? "automatically " : "") + "from " + handover.FromVersion + " to " + AppInfo.Version + "."
             + (blocked.Count > 0 ? " Kept " + Plural(blocked.Count, "block") + " from before the update." : ""));
+        string summary = notes == null ? "" : UpdateFeed.Summary(notes.Notes, maxLines: 12);
+        if (summary.Length > 0)
+        {
+            Log("What's new in " + AppInfo.Version + ":");
+            foreach (string line in summary.Split('\n'))
+                Log("  " + line);
+            // A notice rather than a message box, so an automatic update never interrupts anyone.
+            whatsNew = summary;
+            tips.SetToolTip(updateButton, "Shows what's new in this version.");
+            updateButton.Text = "Updated to " + AppInfo.Version + " · what's new";
+            updateButton.Visible = true;
+        }
         string exe = Application.ExecutablePath;
         string problem = await Task.Run(() => handover.DeleteOldExe(exe));
         Log(problem == null
@@ -1955,6 +2107,8 @@ sealed class MainForm : Form, IAnalyzerHost
         var leftovers = UpdateInstaller.LeftoverDownloads(Path.GetDirectoryName(Application.ExecutablePath));
         if (handover == null && File.Exists(Application.ExecutablePath + ".old"))
             leftovers.Add(Application.ExecutablePath + ".old");
+        if (handover == null)
+            UpdateNotes.Discard(AppInfo.DataDir);   // notes from an update that never started its new version
         foreach (string part in leftovers)
         {
             try
