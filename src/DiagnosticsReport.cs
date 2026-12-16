@@ -16,6 +16,7 @@ sealed class ReportData
     public string Game;
     public string SelfTest;
     public List<string> Blocks = new List<string>();    // one line per location with a rule
+    public List<string> TurnedOff = new List<string>(); // location codes whose only rules are switched off
     public List<string> Waiting = new List<string>();   // ticked but not applied yet
     public int Pending;                                  // rows that differ from the firewall until Apply
     public List<string> BestPingByRegion = new List<string>();
@@ -43,6 +44,8 @@ static class DiagnosticsReport
 
         sb.AppendLine();
         AppendList(sb, "Blocks", data.Blocks);
+        if (data.TurnedOff.Count > 0)
+            sb.AppendLine("Turned off because Windows wouldn't delete them (they block nothing): " + string.Join(", ", data.TurnedOff));
         AppendList(sb, "Ticked, waiting for Apply", data.Waiting);
         sb.AppendLine("Pending changes: " + (data.Pending == 0 ? "none" : data.Pending.ToString(CultureInfo.InvariantCulture)));
         sb.AppendLine("Best ping by region: " + (data.BestPingByRegion.Count == 0 ? "none yet" : string.Join(" · ", data.BestPingByRegion)));

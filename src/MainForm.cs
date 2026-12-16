@@ -43,7 +43,8 @@ sealed class MainForm : Form, IAnalyzerHost
 
     SdrConfig config;
     List<RelayPop> pops = new List<RelayPop>();
-    Dictionary<string, HashSet<string>> blocked = NewCodeMap();   // this app's rules: location code -> IPs
+    Dictionary<string, HashSet<string>> blocked = NewCodeMap();   // this app's rules that are on: location code -> IPs
+    List<string> turnedOff = new List<string>();                   // locations whose only rules are switched off (block nothing)
     Dictionary<string, int> pings = NewPingMap();                 // location code -> ms, -1 = no reply
     readonly Dictionary<string, LocationStats> stats = new Dictionary<string, LocationStats>(StringComparer.OrdinalIgnoreCase);
     Dictionary<string, RelayInfo> relayByIp = new Dictionary<string, RelayInfo>(StringComparer.OrdinalIgnoreCase);   // for Live route
@@ -98,6 +99,7 @@ sealed class MainForm : Form, IAnalyzerHost
     // What the log last said, so background checks only add a line when something changes.
     string loggedFirewall;                 // firewall summary
     HashSet<string> loggedRules;           // this app's rules (null until the first read)
+    string loggedTurnedOff;                // turned-off rules, as logged last (null until the first read)
     string loggedPingState;                // which locations were silent or leaking
     bool logNextPing = true;               // the next ping round is logged whatever it finds
     bool? loggedGameRunning;
@@ -315,6 +317,7 @@ sealed class MainForm : Form, IAnalyzerHost
         try
         {
             await ReloadAsync();
+            await CleanUpTurnedOffRulesAsync();
             // Before the timers start, so nothing changes underneath the question. After an update the blocks
             // were simply carried over, so there's nothing to ask.
             if (handover != null)
@@ -645,7 +648,7 @@ sealed class MainForm : Form, IAnalyzerHost
             snapshot = await WithFirewall(() =>
             {
                 FirewallStatus status = firewall.GetStatus();
-                return new FirewallSnapshot { Status = status, Rules = status.Available ? firewall.GetRules(codes) : NewCodeMap() };
+                return new FirewallSnapshot { Status = status, Rules = status.Available ? firewall.GetRules(codes) : new FirewallRules() };
             });
         }
         catch (Exception ex)
@@ -669,7 +672,8 @@ sealed class MainForm : Form, IAnalyzerHost
             Log("Windows Firewall can be read again.");
         lastFirewallError = null;
         firewallStatus = snapshot.Status;
-        blocked = snapshot.Rules;
+        blocked = snapshot.Rules.Blocks;
+        turnedOff = snapshot.Rules.TurnedOffOnly;
         firewallLabel.Text = firewallStatus.Summary;
         firewallLabel.ForeColor = firewallStatus.Enforcing ? GoodColor : BadColor;
         LogFirewallChanges(afterOwnChange);
@@ -712,6 +716,16 @@ sealed class MainForm : Form, IAnalyzerHost
                 Log("This app's firewall rules were changed outside the app: " + changes + ".");
         }
         loggedRules = now;
+
+        string off = LogText.CodeList(turnedOff);
+        if (off != loggedTurnedOff)
+        {
+            if (turnedOff.Count > 0)
+                Log("Rules turned off because Windows wouldn't delete them (they block nothing): " + off + ".");
+            else if (loggedTurnedOff != null)
+                Log("No turned-off rules are left.");
+            loggedTurnedOff = off;
+        }
     }
 
     // Ticks every current location that `which` picks and applies at once: Block Europe, a click on a region's
@@ -785,19 +799,21 @@ sealed class MainForm : Form, IAnalyzerHost
         if (addsBlocks && !ConfirmFirewallUsable())
             return;
 
-        Dictionary<string, string> removeNames = plan.ToRemove.ToDictionary(code => code, PopName, StringComparer.OrdinalIgnoreCase);
+        Func<string, string> names = NameLookup(plan.ToRemove);
         Log("Applying: " + LogText.PlanSummary(plan) + ".");
         Stopwatch timer = Stopwatch.StartNew();
+        RuleChangeReport report = null;
         SetBusy(true);
         changingRules = true;
         try
         {
-            await WithFirewall(() => ExecutePlan(plan, removeNames));
-            Log("Applied in " + timer.ElapsedMilliseconds + " ms.");
+            report = await WithFirewall(() => RuleWork.Apply(firewall, plan, names, Log));
+            Log("Applied in " + timer.ElapsedMilliseconds + " ms"
+                + (report.Failed.Count > 0 ? "; didn't go through: " + LogText.CodeList(report.Failed.Select(f => f.Code)) : "") + ".");
         }
         catch (Exception ex)
         {
-            ShowError("Couldn't change the firewall rules", "Applying stopped partway: " + Com.Describe(ex));
+            ShowError("Couldn't change the firewall rules", "Applying stopped: " + Com.Describe(ex));
         }
         finally
         {
@@ -819,53 +835,37 @@ sealed class MainForm : Form, IAnalyzerHost
         logNextPing = true;
         InvalidatePings();
         await RefreshFirewallAsync(rebuildList: false, afterOwnChange: true);
+        if (report != null)
+            ShowMessage(RuleMessages.After(report, PopLabel));   // after the refresh, so the list behind it is up to date
         await RefreshPingsAsync();
     }
 
-    // Runs on the firewall worker thread.
-    int ExecutePlan(BlockPlan plan, Dictionary<string, string> removeNames)
-    {
-        foreach (string code in plan.ToRemove)
-        {
-            firewall.RemovePopRule(code);
-            Log("Unblocked " + removeNames[code] + ".");
-        }
-        foreach (RelayPop pop in plan.ToUpdate)
-        {
-            firewall.AddPopRule(pop);
-            Log("Updated " + pop.Desc + " (" + pop.Code + ") to Valve's current relays.");
-        }
-        foreach (RelayPop pop in plan.ToAdd)
-        {
-            firewall.AddPopRule(pop);
-            Log("Blocked " + pop.Desc + " (" + pop.Code + "), " + (pop.Relays.Count == 1 ? "1 relay address" : pop.Relays.Count + " relay addresses") + ".");
-        }
-        return plan.Count;
-    }
-
     // Only blocked by another rule change, not by the relay list loading, so auto-unblock and
-    // the close prompt still work while a download is slow.
+    // the close prompt still work while a download is slow. Every block is tried, even after one fails.
     async Task UnblockAllAsync(string reason)
     {
         if (changingRules)
             return;
         HashSet<string> codes = ProbeCodes();
+        Func<string, string> names = NameLookup(codes);
+        Stopwatch timer = Stopwatch.StartNew();
+        RuleChangeReport report = null;
         SetBusy(true);
         changingRules = true;
         try
         {
-            int removed = await WithFirewall(() =>
+            report = await WithFirewall(() =>
             {
-                Dictionary<string, HashSet<string>> current = firewall.GetRules(codes);
-                foreach (string code in current.Keys)
-                    firewall.RemovePopRule(code);
-                return current.Count;
+                FirewallRules current = firewall.GetRules(codes);
+                // Turned-off rules block nothing, but Windows may let them go by now, so they're tried quietly.
+                return RuleWork.Unblock(firewall, current.Blocks.Keys.ToList(), current.TurnedOffOnly, names, Log);
             });
-            Log(removed == 0 ? "There were no blocks to remove." : "Removed " + Plural(removed, "block") + (reason == null ? "." : " (" + reason + ")."));
+            Log(LogText.UnblockSummary(report, reason) + " Took " + timer.ElapsedMilliseconds + " ms.");
         }
         catch (Exception ex)
         {
-            ShowError("Couldn't remove the blocks", "Unblocking stopped partway: " + Com.Describe(ex));
+            // Only reading the rules can fail here, before anything was changed.
+            ShowError("Couldn't remove the blocks", "Couldn't read Windows Firewall's rules, so nothing was removed. " + Com.Describe(ex));
         }
         finally
         {
@@ -875,7 +875,55 @@ sealed class MainForm : Form, IAnalyzerHost
         logNextPing = true;
         InvalidatePings();
         await RefreshFirewallAsync(rebuildList: true, afterOwnChange: true);
+        if (report != null)
+            ShowMessage(RuleMessages.After(report, PopLabel));
         await RefreshPingsAsync();
+    }
+
+    // Rules Windows wouldn't delete were switched off instead. Windows usually lets them go after a restart,
+    // so each start tries again, quietly: they block nothing either way.
+    async Task CleanUpTurnedOffRulesAsync()
+    {
+        if (turnedOff.Count == 0 || changingRules || IsDisposed)
+            return;
+        List<string> codes = turnedOff.ToList();
+        Func<string, string> names = NameLookup(codes);
+        Log("Deleting " + Plural(codes.Count, "turned-off rule") + " left from before: " + LogText.CodeList(codes) + ".");
+        SetBusy(true);
+        changingRules = true;
+        try
+        {
+            await WithFirewall(() => RuleWork.Unblock(firewall, new string[0], codes, names, Log));
+        }
+        catch (Exception ex)
+        {
+            Log("Couldn't delete the turned-off rules: " + Com.Describe(ex));
+        }
+        finally
+        {
+            changingRules = false;
+            SetBusy(false);
+        }
+        await RefreshFirewallAsync(rebuildList: false, afterOwnChange: true);
+    }
+
+    // "Amsterdam (ams)" for each code, worked out here on the window's thread so the firewall thread can use it.
+    Func<string, string> NameLookup(IEnumerable<string> codes)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string code in codes)
+            map[code] = PopName(code);
+        return code => map.TryGetValue(code, out string name) ? name : code;
+    }
+
+    void ShowMessage(UserMessage message)
+    {
+        if (message == null || IsDisposed)
+            return;
+        if (message.IsError)
+            ShowError(message.Title, message.Text);
+        else
+            ShowInfo(message.Title, message.Text);
     }
 
     async Task RefreshPingsAsync()
@@ -1109,8 +1157,8 @@ sealed class MainForm : Form, IAnalyzerHost
             }
             notes.Pass("Added a test rule that blocks " + target.Desc + ".");
 
-            Dictionary<string, HashSet<string>> rules = await WithFirewall(() => firewall.GetRules(new[] { SelfTest.RuleCode }));
-            if (rules.TryGetValue(SelfTest.RuleCode, out HashSet<string> listed) && IpList.SameSet(listed, rule.Relays))
+            FirewallRules rules = await WithFirewall(() => firewall.GetRules(new[] { SelfTest.RuleCode }));
+            if (rules.Blocks.TryGetValue(SelfTest.RuleCode, out HashSet<string> listed) && IpList.SameSet(listed, rule.Relays))
                 notes.Pass("Windows lists the rule with the right addresses.");
             else
                 notes.Fail("Windows doesn't list the rule as expected, so statuses in this app may be wrong.",
@@ -1137,10 +1185,10 @@ sealed class MainForm : Form, IAnalyzerHost
         finally
         {
             // Always take the test rule back out, whatever happened above (even a half-made rule).
-            removalProblem = await RemoveTestRuleAsync();
+            TestRuleRemoval removal = await RemoveTestRuleAsync();
+            removalProblem = removal.Problem;
             if (removalProblem != null)
-                notes.Fail(removalProblem, "Click Unblock all, or delete \"" + AppInfo.RulePrefix + SelfTest.RuleCode
-                                           + "\" under Outbound Rules in Windows Defender Firewall.");
+                notes.Fail(removalProblem, removal.Advice);
             else if (added)
                 notes.Pass("Removed the test rule.");
         }
@@ -1155,18 +1203,35 @@ sealed class MainForm : Form, IAnalyzerHost
         }
     }
 
-    // Null when the test rule is gone; otherwise a line saying what went wrong.
-    async Task<string> RemoveTestRuleAsync()
+    sealed class TestRuleRemoval
     {
+        public string Problem;   // null when the test rule is gone
+        public string Advice;
+    }
+
+    async Task<TestRuleRemoval> RemoveTestRuleAsync()
+    {
+        string deleteByHand = "Click Unblock all, or delete \"" + AppInfo.RulePrefix + SelfTest.RuleCode
+                              + "\" under Outbound Rules in Windows Defender Firewall.";
         try
         {
-            await WithFirewall(() => { firewall.RemovePopRule(SelfTest.RuleCode); return true; });
-            Dictionary<string, HashSet<string>> left = await WithFirewall(() => firewall.GetRules(new[] { SelfTest.RuleCode }));
-            return left.ContainsKey(SelfTest.RuleCode) ? "The test rule is still there after removing it." : null;
+            RuleRemoval removal = await WithFirewall(() => firewall.RemovePopRule(SelfTest.RuleCode));
+            if (removal == RuleRemoval.TurnedOff)
+            {
+                return new TestRuleRemoval
+                {
+                    Problem = "Windows wouldn't delete the test rule, so it was turned off instead. Windows Firewall seems to be stuck on this PC.",
+                    Advice = "Restart the PC, then run the test again. The app deletes the turned-off rule when it starts."
+                };
+            }
+            FirewallRules left = await WithFirewall(() => firewall.GetRules(new[] { SelfTest.RuleCode }));
+            return left.Blocks.ContainsKey(SelfTest.RuleCode)
+                ? new TestRuleRemoval { Problem = "The test rule is still there after removing it.", Advice = deleteByHand }
+                : new TestRuleRemoval();
         }
         catch (Exception ex)
         {
-            return "Couldn't remove the test rule: " + Com.Describe(ex);
+            return new TestRuleRemoval { Problem = "Couldn't remove the test rule: " + Com.Describe(ex), Advice = deleteByHand };
         }
     }
 
@@ -1231,6 +1296,7 @@ sealed class MainForm : Form, IAnalyzerHost
             if (state.Pending)
                 data.Pending++;
         }
+        data.TurnedOff.AddRange(turnedOff);
 
         // Best reply per region; "no reply" when every location there was pinged and none answered.
         foreach (string region in RegionClassifier.Order)
@@ -1487,6 +1553,7 @@ sealed class MainForm : Form, IAnalyzerHost
         else if (hasRule && ms >= 0) { state.Status = "Not working: still answers ping"; state.Color = BadColor; }
         else if (hasRule && !anyRelayAnswers) { state.Status = "Blocked (ping can't confirm)"; state.Color = GoodColor; }
         else if (hasRule) { state.Status = "Blocked ✓"; state.Color = GoodColor; }
+        else if (turnedOff.Contains(pop.Code, StringComparer.OrdinalIgnoreCase)) { state.Status = "Open · stuck rule turned off"; state.Color = SystemColors.GrayText; }
         else { state.Status = "Open"; state.Color = SystemColors.GrayText; }
         return state;
     }
@@ -1908,6 +1975,7 @@ sealed class MainForm : Form, IAnalyzerHost
     {
         var codes = new HashSet<string>(settings.KnownCodes, StringComparer.OrdinalIgnoreCase);
         codes.UnionWith(blocked.Keys);
+        codes.UnionWith(turnedOff);
         if (config != null)
             codes.UnionWith(config.Pops.Select(p => p.Code));
         codes.Add(SelfTest.RuleCode);

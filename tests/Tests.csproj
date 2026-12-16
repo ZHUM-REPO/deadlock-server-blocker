@@ -13,6 +13,7 @@
     <Compile Include="TestRunner.cs" />
     <Compile Include="AnalyzerTests.cs" />
     <Compile Include="UpdaterTests.cs" />
+    <Compile Include="FirewallTests.cs" />
     <None Include="sample-sdr.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

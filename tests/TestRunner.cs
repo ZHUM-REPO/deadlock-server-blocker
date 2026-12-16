@@ -192,6 +192,7 @@ static class TestRunner
         RouteAndStats(config);
         AnalyzerTests.Run(Check);
         UpdaterTests.Run(Check);
+        FirewallTests.Run(Check);
 
         Console.WriteLine();
         Console.WriteLine(passed + " passed, " + Failures.Count + " failed");

@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Threading;
+using Microsoft.Win32;
 
 // Runs on a real Windows PC as administrator (GitHub Actions' windows-latest): the parts of the app the Linux tests
 // can only fake. Usage: DeadlockServerBlocker.WindowsTests.exe <path to the built DeadlockServerBlocker.exe> <version>
@@ -29,6 +30,7 @@ static class WindowsTests
         Run("event tracing layout", EtwLayout);
         Run("Live route", LiveRoute);
         Run("Windows Firewall", Firewall);
+        Run("a rule Windows won't delete", StuckRule);
         Run("ping and traceroute", PingAndTraceroute);
         Run("process probe", ProcessProbe);
         Run("updater", () => Updater(args));
@@ -200,24 +202,208 @@ static class WindowsTests
         try
         {
             Sta.Run(() => { firewall.AddPopRule(pop); return true; }).Wait();
-            Dictionary<string, HashSet<string>> rules = Sta.Run(() => firewall.GetRules(new[] { code })).Result;
+            Dictionary<string, HashSet<string>> rules = Sta.Run(() => firewall.GetRules(new[] { code })).Result.Blocks;
             Check("rule added and listed with its addresses", rules.ContainsKey(code) && rules[code].SetEquals(pop.Relays),
                   rules.ContainsKey(code) ? string.Join(",", rules[code]) : "missing");
 
             var changed = new RelayPop(code, "CI test", RegionClassifier.Other, new List<string> { "203.0.113.79" });
             Sta.Run(() => { firewall.AddPopRule(changed); return true; }).Wait();
-            rules = Sta.Run(() => firewall.GetRules(new[] { code })).Result;
+            rules = Sta.Run(() => firewall.GetRules(new[] { code })).Result.Blocks;
             Check("rule replaced", rules.ContainsKey(code) && rules[code].SetEquals(changed.Relays));
+            Check("replacing doesn't leave a second rule", Sta.Run(() => CountRulesNamed(AppInfo.RulePrefix + code)).Result == 1);
         }
         finally
         {
-            Sta.Run(() => { firewall.RemovePopRule(code); return true; }).Wait();
+            Check("rule deleted", Sta.Run(() => firewall.RemovePopRule(code)).Result == RuleRemoval.Deleted);
         }
-        Check("rule removed", !Sta.Run(() => firewall.GetRules(new[] { code })).Result.ContainsKey(code));
-        bool again = true;
-        try { Sta.Run(() => { firewall.RemovePopRule(code); return true; }).Wait(); }
-        catch (Exception) { again = false; }
-        Check("removing a rule that's gone is harmless", again);
+        FirewallRules left = Sta.Run(() => firewall.GetRules(new[] { code })).Result;
+        Check("rule removed", !left.Blocks.ContainsKey(code) && !left.TurnedOff.Contains(code));
+        RuleRemoval again = RuleRemoval.Deleted;
+        try { again = Sta.Run(() => firewall.RemovePopRule(code)).Result; }
+        catch (Exception ex) { Note("removing again: " + ex); }
+        Check("removing a rule that's gone is harmless", again == RuleRemoval.NotThere, again.ToString());
+    }
+
+    const string SavedRulesKey = @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+
+    // One PC (1.6.0): Windows kept listing a rule but said it didn't exist whenever the app deleted it
+    // (0x80070002), until a restart. The likely cause: the firewall service's copy of the rules in memory and its
+    // saved copy in the registry had fallen out of step. This removes test rules' saved copies behind the service's
+    // back, reports whether that recreates the error, and checks that the app unblocks and re-blocks such rules anyway.
+    static void StuckRule()
+    {
+        var firewall = new WindowsFirewall();
+        firewall.SetLogger(line => Note("app: " + line));
+        string[] codes = { "citestraw", "citeststuck", "citestreblock", "citestkeep", "citestnormal" };
+        List<RelayPop> pops = codes.Select((c, i) => new RelayPop(c, "CI stuck-rule test", RegionClassifier.Other,
+                                                                  new List<string> { "203.0.113." + (90 + i) })).ToList();
+        try
+        {
+            foreach (RelayPop pop in pops)
+                Sta.Run(() => { firewall.AddPopRule(pop); return true; }).Wait();
+
+            // 1. Does a rule without its saved copy behave like the one in the 1.6.0 report?
+            string problem = DeleteSavedCopy("citestraw");
+            if (problem != null)
+            {
+                Annotate("warning", "Couldn't remove a test rule's saved copy (" + problem + "), so the explanation for the stuck-rule error wasn't checked.");
+                return;
+            }
+            string raw = Sta.Run(() => RawDelete(AppInfo.RulePrefix + "citestraw")).Result;
+            bool recreated = raw == "refused";
+            if (recreated)
+                Annotate("notice", "Recreated the stuck-rule error from the 1.6.0 report: after a rule's saved copy was removed, Windows still listed the rule but said it doesn't exist when deleting it (0x80070002).");
+            else if (raw == "gone")
+                Annotate("warning", "Not recreated: Windows dropped the rule as soon as its saved copy was removed, so that isn't what happened on the PC in the 1.6.0 report.");
+            else if (raw == "deleted")
+                Annotate("warning", "Not recreated: Windows deleted the rule without its saved copy, so that isn't what happened on the PC in the 1.6.0 report.");
+            else
+                Annotate("warning", "Not recreated: deleting a rule without its saved copy gave " + raw + ".");
+
+            // 2. The app unblocks such a rule, whatever Windows does.
+            DeleteSavedCopy("citeststuck");
+            RuleRemoval removal = Remove(firewall, "citeststuck", out string error);
+            FirewallRules afterRemoval = Sta.Run(() => firewall.GetRules(new[] { "citeststuck" })).Result;
+            Check("app unblocks a rule Windows won't delete (" + removal + ")", error == null && !afterRemoval.Blocks.ContainsKey("citeststuck"), error);
+            if (recreated)
+            {
+                Check("app noticed the stuck rule", removal != RuleRemoval.NotThere, removal.ToString());
+                Annotate("notice", removal == RuleRemoval.Deleted
+                    ? "The app unblocked the stuck rule: turning it off let Windows delete it."
+                    : "The app unblocked the stuck rule by turning it off; Windows still won't delete it until a restart.");
+            }
+
+            // 3. Blocking again (Apply, or new relays) over a stuck rule updates it rather than adding a second one.
+            DeleteSavedCopy("citestreblock");
+            var changed = new RelayPop("citestreblock", "CI stuck-rule test", RegionClassifier.Other, new List<string> { "203.0.113.99" });
+            string addError = null;
+            try { Sta.Run(() => { firewall.AddPopRule(changed); return true; }).Wait(); }
+            catch (Exception ex) { addError = Com.Describe(ex.InnerException ?? ex); }
+            FirewallRules afterAdd = Sta.Run(() => firewall.GetRules(new[] { "citestreblock" })).Result;
+            Check("app blocks again over a stuck rule", addError == null && afterAdd.Blocks.TryGetValue("citestreblock", out HashSet<string> ips)
+                  && ips.SetEquals(changed.Relays), addError);
+            Check("blocking again leaves one rule switched on", Sta.Run(() => CountRulesNamed(AppInfo.RulePrefix + "citestreblock", enabledOnly: true)).Result == 1);
+
+            // 4. Unblock all carries on past a stuck rule.
+            DeleteSavedCopy("citestkeep");
+            var log = new List<string>();
+            RuleChangeReport report = Sta.Run(() => RuleWork.Unblock(firewall, new[] { "citestkeep", "citestnormal" }, new string[0], c => c, log.Add)).Result;
+            foreach (string line in log)
+                Note("unblock: " + line);
+            FirewallRules afterAll = Sta.Run(() => firewall.GetRules(new[] { "citestkeep", "citestnormal" })).Result;
+            Check("unblock all: nothing failed", report.Failed.Count == 0, string.Join("; ", report.Failed.Select(f => f.Code + ": " + Com.Describe(f.Error))));
+            Check("unblock all: both unblocked", !afterAll.Blocks.ContainsKey("citestkeep") && !afterAll.Blocks.ContainsKey("citestnormal"));
+        }
+        finally
+        {
+            foreach (string code in codes)
+            {
+                try { Note("cleanup " + code + ": " + Sta.Run(() => firewall.RemovePopRule(code)).Result); }
+                catch (Exception ex) { Note("cleanup " + code + ": " + Com.Describe(ex.InnerException ?? ex)); }
+            }
+        }
+    }
+
+    static RuleRemoval Remove(WindowsFirewall firewall, string code, out string error)
+    {
+        error = null;
+        try
+        {
+            return Sta.Run(() => firewall.RemovePopRule(code)).Result;
+        }
+        catch (Exception ex)
+        {
+            error = Com.Describe(ex.InnerException ?? ex);
+            return RuleRemoval.NotThere;
+        }
+    }
+
+    // Null when the rule's saved copy was removed from the registry; otherwise why not.
+    static string DeleteSavedCopy(string code)
+    {
+        string marker = "|Name=" + AppInfo.RulePrefix + code + "|";
+        try
+        {
+            using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey key = hklm.OpenSubKey(SavedRulesKey, writable: true))
+            {
+                if (key == null)
+                    return "the firewall's rules key isn't there";
+                List<string> values = key.GetValueNames()
+                    .Where(v => (key.GetValue(v) as string ?? "").IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0)
+                    .ToList();
+                if (values.Count == 0)
+                    return "no saved copy found";
+                foreach (string value in values)
+                    key.DeleteValue(value);
+                Note("removed the saved copy of \"" + AppInfo.RulePrefix + code + "\" from the registry (" + string.Join(", ", values) + ")");
+                return null;
+            }
+        }
+        catch (Exception ex)
+        {
+            return ex.GetType().Name + ": " + ex.Message;
+        }
+    }
+
+    // Straight through COM, without the app's retries: "gone", "deleted", "refused" (0x80070002) or "error: …".
+    static string RawDelete(string name)
+    {
+        object policy = Com.Create("HNetCfg.FwPolicy2");
+        object rules = Com.Get(policy, "Rules");
+        try
+        {
+            try { Com.Release(Com.Call(rules, "Item", name)); }
+            catch (Exception ex) when (Com.IsNotFound(ex)) { return "gone"; }
+            try
+            {
+                Com.Call(rules, "Remove", name);
+                return "deleted";
+            }
+            catch (Exception ex)
+            {
+                return Com.IsNotFound(ex) ? "refused" : "error: " + Com.Describe(ex);
+            }
+        }
+        finally
+        {
+            Com.Release(rules);
+            Com.Release(policy);
+        }
+    }
+
+    static int CountRulesNamed(string name, bool enabledOnly = false)
+    {
+        object policy = Com.Create("HNetCfg.FwPolicy2");
+        object rules = Com.Get(policy, "Rules");
+        int count = 0;
+        try
+        {
+            foreach (object rule in (System.Collections.IEnumerable)rules)
+            {
+                try
+                {
+                    if (string.Equals(Com.Get(rule, "Name") as string, name, StringComparison.OrdinalIgnoreCase)
+                        && (!enabledOnly || Convert.ToBoolean(Com.Get(rule, "Enabled"))))
+                        count++;
+                }
+                catch (Exception) { /* another program's odd rule */ }
+                finally { Com.Release(rule); }
+            }
+        }
+        finally
+        {
+            Com.Release(rules);
+            Com.Release(policy);
+        }
+        return count;
+    }
+
+    // Shows on the GitHub Actions run's summary page as well as in the log.
+    static void Annotate(string level, string message)
+    {
+        Note(message);
+        Console.WriteLine("::" + level + " title=Stuck rule test::" + message.Replace("%", "%25"));
     }
 
     static void PingAndTraceroute()

@@ -1,4 +1,4 @@
-# Deadlock Server Blocker 1.9.0
+# Deadlock Server Blocker 1.10.0
 
 A small Windows app that blocks Valve relay locations with Windows Firewall rules, so Deadlock matchmaking skips those regions. It works the same way as the Overwatch server blockers and the CS2 server pickers. It also shows how good your route to each location is, which relay a match actually runs through, and whether a busy connection makes you lag. Not affiliated with Valve.
 
@@ -13,8 +13,8 @@ A small Windows app that blocks Valve relay locations with Windows Firewall rule
 - **Block Europe** ticks every European location and applies it in one click. You can also tick any rows yourself and press **Apply ticks**.
 - **Click a region's heading** in the list, like "Asia · 5 locations", to block that whole region in one click, the same way Block Europe does. The pointer turns into a hand over the headings. Clicking a heading never unblocks anything, so a stray click can't open up a region you blocked.
 - **Block all** blocks every location in one click. Deadlock then has no servers to use until you unblock some: untick them and press **Apply ticks**, or use **Unblock all**.
-- Each blocked location gets one outbound Block rule named `Deadlock Server Blocker - <code>` (group "Deadlock Server Blocker"). The app only ever reads, changes or deletes rules with that name. It never resets, disables or reconfigures the firewall.
-- **Unblock all** removes only this app's rules.
+- Each blocked location gets one outbound Block rule named `Deadlock Server Blocker - <code>` (group "Deadlock Server Blocker"). The app only ever reads, changes, turns off or deletes rules with that name. It never resets, disables or reconfigures the firewall.
+- **Unblock all** removes only this app's rules. It tries every location even if one fails. If Windows won't delete a rule (this happens when Windows Firewall gets stuck, until the PC restarts), the app turns that rule off instead, so the location is unblocked anyway, and deletes it the next time the app starts. Such a location shows **Open · stuck rule turned off**.
 - Shows whether Windows Firewall is actually on for your current network, and warns you if it's off or controlled by Group Policy. If it's off, the rules do nothing.
 - **Auto-unblock when Deadlock closes**: once `deadlock.exe` has been seen running, the blocks are removed a few seconds after it exits. Blocks you set while Deadlock is closed wait for your next game. This only works while the window is open. If you close the window with blocks still active, it asks whether to remove them first.
 - **Leftover blocks**: blocks stay in place after a crash, a PC restart, or answering No when closing. With auto-unblock on, the app offers to remove them when it starts, unless Deadlock is already running. With auto-unblock off it assumes you want them kept.
@@ -25,6 +25,7 @@ A small Windows app that blocks Valve relay locations with Windows Firewall rule
   - Downloading or loading Valve's relay list, including entries it skipped and why.
   - Windows Firewall's state, and this app's rules found at startup or changed by something else.
   - Every rule added or removed, a ping summary after each change, and Deadlock starting and closing.
+  - When Windows refuses a change: which rule, which step failed (looking it up, deleting it, turning it off) and Windows' error code.
   - Auto-unblock, the self-test, errors and crashes.
 
   Checks that repeat in the background (firewall and ping every 15 seconds, Deadlock every 3) only add a line when their result changes. Ping summaries point out blocked locations that still answer and unblocked ones that don't.
@@ -87,20 +88,22 @@ This is a workaround, not a setting Valve supports:
 ## Files
 
 - Settings, the saved relay list and the log are in `%LOCALAPPDATA%\DeadlockServerBlocker` (Win+R, paste that path, Enter). The log is `log.txt`; past 1 MB it becomes `log.old.txt` and a new one starts. Match recordings are in the `matches` folder there, and your city is in `analyzer.ini`. Nothing is ever uploaded.
-- To remove the rules by hand: open **Windows Defender Firewall with Advanced Security** (`wf.msc`), go to **Outbound Rules**, and delete everything in the group "Deadlock Server Blocker". The self-test's temporary rule is `Deadlock Server Blocker - selftest`; it's normally gone within seconds, and **Unblock all** removes it too if it was ever left behind.
+- To remove the rules by hand: open **Windows Defender Firewall with Advanced Security** (`wf.msc`), go to **Outbound Rules**, and delete everything in the group "Deadlock Server Blocker". The self-test's temporary rule is `Deadlock Server Blocker - selftest`; it's normally gone within seconds, and **Unblock all** removes it too if it was ever left behind. A rule that's switched off blocks nothing; the app deletes it when it starts.
 
 ## Building from source
 
 - **Windows:** `dotnet build -c Release`, or open `DeadlockServerBlocker.csproj` in Visual Studio or Rider. The exe is in `bin/Release/net48/`.
-- **GitHub Actions** (`.github/workflows/build.yml`) builds every push on `windows-latest`, runs the unit tests and the Windows-only checks in `tests/windows` (real firewall rules, Live route's event tracing, ICMP ping and traceroute, the updater's file swap), and keeps the exe as a build artifact. Pushing a tag like `v1.9.0` that matches `<Version>` in the .csproj publishes a release, with notes taken from this README's Versions entry.
+- **GitHub Actions** (`.github/workflows/build.yml`) builds every push on `windows-latest`, runs the unit tests and the Windows-only checks in `tests/windows` (real firewall rules, a rule Windows won't delete, Live route's event tracing, ICMP ping and traceroute, the updater's file swap), and keeps the exe as a build artifact. Pushing a tag like `v1.10.0` that matches `<Version>` in the .csproj publishes a release, with notes taken from this README's Versions entry.
 - **Linux/macOS:** install the .NET SDK and Mono (`mono-devel`), then run `./build.sh`. This produces `dist/DeadlockServerBlocker-<version>.exe`.
-- **Tests:** `tests/run-tests.sh` covers relay-list parsing, region grouping, address handling, the Apply planner, the self-test's choice of relay and verdicts, which region heading a click lands on, the log's summary lines and file rotation, the report (including masking the user folder), and 1.9.0's connection analyzer (ping statistics, the detour check, traceroute, Live route's packet counting and Windows' event layout, match recording and graphs, the bufferbloat test) and updater (release parsing, checksum and identity checks, the file swap and its undo). On Linux the graph tests need Xvfb, which the script starts itself. `tests/demo/run-demo.sh` runs the real UI on Linux with a fake firewall, for smoke testing. Set `DSB_DEMO_NOT_ENFORCED=1` to make the fake firewall ignore its rules, `DSB_DEMO_STUCK_TEST_RULE=1` to make the first removal of the test rule fail, or `DSB_DEMO_FORGET_LIST=1` (with `DSB_DEMO_PRESET`) to start with blocks but no saved relay list. `DSB_DEMO_SCREEN=1024x600x24` runs it on a small screen. For the analyzer: `touch /tmp/dsb-demo-game-running /tmp/dsb-demo-in-match` makes Live route see a match through Dubai (`DSB_DEMO_MATCH_RELAY=fra` picks another location), `DSB_DEMO_DETOUR=dxb` makes that location's ping far higher than its distance explains, and `DSB_DEMO_TRACE_FAILS=1` makes the event tracing fail to start.
+- **Tests:** `tests/run-tests.sh` covers relay-list parsing, region grouping, address handling, the Apply planner, the self-test's choice of relay and verdicts, which region heading a click lands on, the log's summary lines and file rotation, the report (including masking the user folder), and 1.9.0's connection analyzer (ping statistics, the detour check, traceroute, Live route's packet counting and Windows' event layout, match recording and graphs, the bufferbloat test) and updater (release parsing, checksum and identity checks, the file swap and its undo), and 1.10.0's handling of rules Windows won't delete (retrying, turning rules off, carrying on past failures, and the messages and log lines). On Linux the graph tests need Xvfb, which the script starts itself. `tests/demo/run-demo.sh` runs the real UI on Linux with a fake firewall, for smoke testing. Set `DSB_DEMO_NOT_ENFORCED=1` to make the fake firewall ignore its rules, `DSB_DEMO_STUCK_TEST_RULE=1` to make the first removal of the test rule fail, or `DSB_DEMO_FORGET_LIST=1` (with `DSB_DEMO_PRESET`) to start with blocks but no saved relay list. `DSB_DEMO_STUCK=ams,par` makes Windows refuse to delete those rules (they can still be turned off), `DSB_DEMO_STUCK_HARD=lhr` makes it refuse to turn them off too, and `DSB_DEMO_PRESET_OFF=ams` starts with that rule turned off. `DSB_DEMO_SCREEN=1024x600x24` runs it on a small screen. For the analyzer: `touch /tmp/dsb-demo-game-running /tmp/dsb-demo-in-match` makes Live route see a match through Dubai (`DSB_DEMO_MATCH_RELAY=fra` picks another location), `DSB_DEMO_DETOUR=dxb` makes that location's ping far higher than its distance explains, and `DSB_DEMO_TRACE_FAILS=1` makes the event tracing fail to start.
 - **Icon:** `python3 tools/make_icon.py` redraws `src/app.ico` (needs Pillow).
 
 | File | What it does |
 |---|---|
 | `src/MainForm.cs` | The window, Block Europe / region headings / Block all, Apply / Unblock all, auto-unblock |
 | `src/WindowsFirewall.cs` | Windows Firewall through its COM API (one rule per location) |
+| `src/RuleRemoval.cs` | Deleting a rule, and what to do when Windows won't (retry, turn it off) |
+| `src/RuleWork.cs` | Unblock all and Apply, carrying on past failures, and the messages that explain them |
 | `src/SdrConfigService.cs`, `src/SdrConfigParser.cs` | Download, cache and parse Valve's relay list |
 | `src/RegionClassifier.cs` | Groups locations into regions |
 | `src/BlockPlanner.cs` | Works out which rules Apply adds, updates or removes |
@@ -121,6 +124,12 @@ This is a workaround, not a setting Valve supports:
 
 ## Versions
 
+- **1.10.0**: bug fixes.
+  - **Unblocking no longer stops at a stuck rule.** If Windows won't delete a rule, the app turns it off instead, so the location is unblocked anyway. Every other location is still tried, and Apply carries on past a failure the same way. The app deletes turned-off rules the next time it starts. (On one PC, Windows kept listing a rule but said it didn't exist whenever the app deleted it, until the PC was restarted. Unblocking stopped at that rule, so every block stayed on.)
+  - If a block still can't be removed, the message names the locations still blocked, says what Windows said, and what to do (usually: restart the PC).
+  - Blocking a location again while its old rule is stuck reuses that rule instead of adding a second one.
+  - The log records which rule, which step failed and Windows' error code. **Copy report** lists turned-off rules, and **Test this PC** reports a stuck firewall.
+  - GitHub's Windows check now recreates a stuck rule and checks that the app unblocks and re-blocks it.
 - **1.9.0**
   - **Connection analyzer**: Live route shows which relay a match runs through, with its ping, jitter and loss; each match is saved as a graph; the bufferbloat test shows whether a busy connection makes you lag.
   - **Jitter, Loss and Route columns** in the list. Route compares each location's ping with the lowest possible over its distance and flags detours, once you've set your city.

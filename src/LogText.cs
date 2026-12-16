@@ -27,6 +27,21 @@ static class LogText
         return parts.Count == 0 ? "nothing to change" : string.Join(", ", parts);
     }
 
+    // "Removed 32 blocks (auto-unblock); 1 rule turned off instead, because Windows wouldn't delete it: ams; still blocked: par."
+    public static string UnblockSummary(RuleChangeReport report, string reason)
+    {
+        int removed = report.Unblocked.Count + report.TurnedOff.Count;
+        if (removed + report.Failed.Count == 0)
+            return "There were no blocks to remove.";
+        var parts = new List<string> { "Removed " + removed + (removed == 1 ? " block" : " blocks") + (reason == null ? "" : " (" + reason + ")") };
+        int off = report.TurnedOff.Count;
+        if (off > 0)
+            parts.Add((off == 1 ? "1 rule" : off + " rules") + " turned off instead, because Windows wouldn't delete " + (off == 1 ? "it" : "them") + ": " + CodeList(report.TurnedOff));
+        if (report.Failed.Count > 0)
+            parts.Add("still blocked: " + CodeList(report.Failed.Select(f => f.Code)));
+        return string.Join("; ", parts) + ".";
+    }
+
     // "now blocked: fra, lhr; no longer blocked: ams", or null when the two sets are the same.
     public static string RuleChanges(IEnumerable<string> before, IEnumerable<string> after)
     {

@@ -7,8 +7,8 @@ using Microsoft.Win32;
 
 // Windows Defender Firewall through its COM API (HNetCfg.FwPolicy2 / HNetCfg.FWRule).
 // Each blocked location gets one outbound Block rule listing its relay IPs. Only rules whose
-// name starts with AppInfo.RulePrefix are ever read, replaced or deleted; the firewall itself
-// is never reset, disabled or reconfigured. Call from an STA thread (see Sta.Run).
+// name starts with AppInfo.RulePrefix are ever read, replaced, switched off or deleted; the firewall
+// itself is never reset, disabled or reconfigured. Call from an STA thread (see Sta.Run).
 sealed class WindowsFirewall : IFirewall
 {
     const int DirectionOut = 2;            // NET_FW_RULE_DIR_OUT
@@ -124,9 +124,9 @@ sealed class WindowsFirewall : IFirewall
         }
     }
 
-    public Dictionary<string, HashSet<string>> GetRules(IEnumerable<string> probeCodes)
+    public FirewallRules GetRules(IEnumerable<string> probeCodes)
     {
-        var result = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var result = new FirewallRules();
         object policy = Com.Create("HNetCfg.FwPolicy2");
         object rules = null;
         try
@@ -141,7 +141,7 @@ sealed class WindowsFirewall : IFirewall
                 object rule = TryGetRule(rules, RuleName(code));
                 if (rule == null)
                     continue;
-                try { AddRuleAddresses(result, code, rule); }
+                try { AddRule(result, code, rule); }
                 finally { Com.Release(rule); }
             }
             return result;
@@ -155,49 +155,49 @@ sealed class WindowsFirewall : IFirewall
 
     public void AddPopRule(RelayPop pop)
     {
-        object policy = Com.Create("HNetCfg.FwPolicy2");
-        object rules = null;
-        object rule = null;
-        try
+        string name = RuleName(pop.Code);
+        using (ComRuleStore store = OpenStore(pop.Code, name))
         {
-            rules = Com.Get(policy, "Rules");
-            RemoveAllNamed(rules, RuleName(pop.Code));   // replace, never duplicate
+            // Replace, never duplicate.
+            if (RuleRemover.RemoveAll(store, name, pop.Code, log) == RuleRemoval.TurnedOff)
+            {
+                // Windows won't delete the old rule. Reuse it rather than add a second rule with the same name.
+                UpdateInPlace(store, name, pop);
+                log("Windows wouldn't delete the old rule \"" + name + "\", so it was updated and switched back on instead.");
+                return;
+            }
 
-            rule = Com.Create("HNetCfg.FWRule");
-            Com.Set(rule, "Name", RuleName(pop.Code));
-            Com.Set(rule, "Description", "Blocks Valve relay location " + pop.Desc + " (" + pop.Code + ") so Deadlock matchmaking skips it. "
-                                         + "Created by " + AppInfo.Name + " " + AppInfo.Version + ". Safe to delete.");
-            Com.Set(rule, "Grouping", AppInfo.RuleGroup);
-            Com.Set(rule, "Direction", DirectionOut);
-            Com.Set(rule, "Action", ActionBlock);
-            Com.Set(rule, "Protocol", ProtocolAny);
-            Com.Set(rule, "RemoteAddresses", IpList.Format(pop.Relays));
-            Com.Set(rule, "Profiles", AllProfiles);
-            Com.Set(rule, "Enabled", true);
-            Com.Call(rules, "Add", rule);
-        }
-        finally
-        {
-            Com.Release(rule);
-            Com.Release(rules);
-            Com.Release(policy);
+            object rule = null;
+            try
+            {
+                rule = Com.Create("HNetCfg.FWRule");
+                Com.Set(rule, "Name", name);
+                Com.Set(rule, "Description", Description(pop));
+                Com.Set(rule, "Grouping", AppInfo.RuleGroup);
+                Com.Set(rule, "Direction", DirectionOut);
+                Com.Set(rule, "Action", ActionBlock);
+                Com.Set(rule, "Protocol", ProtocolAny);
+                Com.Set(rule, "RemoteAddresses", IpList.Format(pop.Relays));
+                Com.Set(rule, "Profiles", AllProfiles);
+                Com.Set(rule, "Enabled", true);
+                Com.Call(store.Rules, "Add", rule);
+            }
+            catch (Exception ex)
+            {
+                throw new FirewallException(FirewallStep.Add, pop.Code, name, ex);
+            }
+            finally
+            {
+                Com.Release(rule);
+            }
         }
     }
 
-    public void RemovePopRule(string code)
+    public RuleRemoval RemovePopRule(string code)
     {
-        object policy = Com.Create("HNetCfg.FwPolicy2");
-        object rules = null;
-        try
-        {
-            rules = Com.Get(policy, "Rules");
-            RemoveAllNamed(rules, RuleName(code));
-        }
-        finally
-        {
-            Com.Release(rules);
-            Com.Release(policy);
-        }
+        string name = RuleName(code);
+        using (ComRuleStore store = OpenStore(code, name))
+            return RuleRemover.RemoveAll(store, name, code, log);
     }
 
     static string RuleName(string code)
@@ -205,7 +205,47 @@ sealed class WindowsFirewall : IFirewall
         return AppInfo.RulePrefix + code;
     }
 
-    bool TryReadByEnumerating(object rules, Dictionary<string, HashSet<string>> result)
+    static string Description(RelayPop pop)
+    {
+        return "Blocks Valve relay location " + pop.Desc + " (" + pop.Code + ") so Deadlock matchmaking skips it. "
+               + "Created by " + AppInfo.Name + " " + AppInfo.Version + ". Safe to delete.";
+    }
+
+    static ComRuleStore OpenStore(string code, string name)
+    {
+        try
+        {
+            return new ComRuleStore();
+        }
+        catch (Exception ex)
+        {
+            throw new FirewallException(FirewallStep.Open, code, name, ex);
+        }
+    }
+
+    // The rule Windows wouldn't delete, given the location's current relays and switched back on. Its name,
+    // direction, action and protocol are this app's already.
+    static void UpdateInPlace(ComRuleStore store, string name, RelayPop pop)
+    {
+        object rule = null;
+        try
+        {
+            rule = Com.Call(store.Rules, "Item", name);
+            Com.Set(rule, "Description", Description(pop));
+            Com.Set(rule, "RemoteAddresses", IpList.Format(pop.Relays));
+            Com.Set(rule, "Enabled", true);
+        }
+        catch (Exception ex)
+        {
+            throw new FirewallException(FirewallStep.Update, pop.Code, name, ex);
+        }
+        finally
+        {
+            Com.Release(rule);
+        }
+    }
+
+    bool TryReadByEnumerating(object rules, FirewallRules result)
     {
         if (!(rules is IEnumerable all))
         {
@@ -237,7 +277,7 @@ sealed class WindowsFirewall : IFirewall
                     {
                         string code = name.Substring(AppInfo.RulePrefix.Length).Trim();
                         if (SdrConfigParser.IsSafeCode(code))
-                            AddRuleAddresses(result, code, rule);   // a failure on one of our own rules is not skipped
+                            AddRule(result, code, rule);   // a failure on one of our own rules is not skipped
                     }
                 }
                 finally
@@ -262,15 +302,15 @@ sealed class WindowsFirewall : IFirewall
         return true;
     }
 
-    static void AddRuleAddresses(Dictionary<string, HashSet<string>> result, string code, object rule)
+    // A switched-off rule blocks nothing, so it's listed as turned off rather than as a block.
+    static void AddRule(FirewallRules result, string code, object rule)
     {
-        string addresses = Com.Get(rule, "RemoteAddresses") as string;
-        if (!result.TryGetValue(code, out HashSet<string> ips))
+        if (!Convert.ToBoolean(Com.Get(rule, "Enabled")))
         {
-            ips = new HashSet<string>(StringComparer.Ordinal);
-            result[code] = ips;
+            result.TurnedOff.Add(code);
+            return;
         }
-        ips.UnionWith(IpList.Parse(addresses));
+        result.AddBlock(code, IpList.Parse(Com.Get(rule, "RemoteAddresses") as string));
     }
 
     // Null only when the rule doesn't exist. Any other failure (access denied, firewall service trouble)
@@ -287,18 +327,100 @@ sealed class WindowsFirewall : IFirewall
         }
     }
 
-    // Rule names aren't unique in Windows Firewall, so keep removing until none is left.
-    static void RemoveAllNamed(object rules, string name)
+    // One connection to Windows Firewall's rule list, for RuleRemover.
+    sealed class ComRuleStore : IRuleStore, IDisposable
     {
-        for (int i = 0; i < 50; i++)
+        object policy;
+        object rules;
+
+        public ComRuleStore()
         {
-            object existing = TryGetRule(rules, name);
-            if (existing == null)
-                return;
-            Com.Release(existing);
-            Com.Call(rules, "Remove", name);
+            Open();
         }
-        throw new InvalidOperationException("Windows kept the firewall rule \"" + name + "\" after repeated attempts to delete it.");
+
+        public object Rules => rules;
+
+        void Open()
+        {
+            policy = Com.Create("HNetCfg.FwPolicy2");
+            rules = Com.Get(policy, "Rules");
+        }
+
+        public bool Exists(string name)
+        {
+            object rule = TryGetRule(rules, name);
+            Com.Release(rule);
+            return rule != null;
+        }
+
+        public void Delete(string name) => Com.Call(rules, "Remove", name);
+
+        public int TurnOffAll(string name)
+        {
+            // Every rule with the name, so a second one hiding behind the first can't keep blocking. Item finds only
+            // one, so it's the fallback when the list can't be walked.
+            List<object> matches = FindAll(name);
+            if (matches == null || matches.Count == 0)
+                matches = new List<object> { Com.Call(rules, "Item", name) };
+            try
+            {
+                foreach (object rule in matches)
+                {
+                    if (Convert.ToBoolean(Com.Get(rule, "Enabled")))
+                        Com.Set(rule, "Enabled", false);
+                }
+                return matches.Count;
+            }
+            finally
+            {
+                foreach (object rule in matches)
+                    Com.Release(rule);
+            }
+        }
+
+        // Null when the rule list can't be walked.
+        List<object> FindAll(string name)
+        {
+            if (!(rules is IEnumerable all))
+                return null;
+            var found = new List<object>();
+            try
+            {
+                foreach (object rule in all)
+                {
+                    string ruleName = null;
+                    try { ruleName = Com.Get(rule, "Name") as string; }
+                    catch (Exception) { /* some other program's odd rule */ }
+                    if (ruleName != null && string.Equals(ruleName.Trim(), name, StringComparison.OrdinalIgnoreCase))
+                        found.Add(rule);
+                    else
+                        Com.Release(rule);
+                }
+                return found;
+            }
+            catch (Exception)
+            {
+                foreach (object rule in found)
+                    Com.Release(rule);
+                return null;
+            }
+        }
+
+        public void Reopen()
+        {
+            Release();
+            Open();
+        }
+
+        void Release()
+        {
+            Com.Release(rules);
+            Com.Release(policy);
+            rules = null;
+            policy = null;
+        }
+
+        public void Dispose() => Release();
     }
 
     bool IsProfileEnabled(object policy, int profileBit)

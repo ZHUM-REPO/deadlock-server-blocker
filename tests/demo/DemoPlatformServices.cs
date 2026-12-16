@@ -27,10 +27,20 @@ static class PlatformServices
 sealed class FakeFirewall : IFirewall
 {
     readonly Dictionary<string, HashSet<string>> rules = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> off = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // rules switched off
+
+    // DSB_DEMO_STUCK=ams,par: Windows won't delete those rules (0x80070002), but they can be switched off.
+    // DSB_DEMO_STUCK_HARD=lhr: they can't be switched off either, like the PC in the 1.6.0 report before its restart.
+    readonly HashSet<string> stuck = CodesFrom("DSB_DEMO_STUCK");
+    readonly HashSet<string> stuckHard = CodesFrom("DSB_DEMO_STUCK_HARD");
+    Action<string> log = delegate { };
 
     // DSB_DEMO_PRESET=fra,ams starts the demo with those blocks already in place, like after a restart.
+    // DSB_DEMO_PRESET_OFF=ams starts with that location's rule switched off, as 1.10.0 leaves a stuck rule.
     public FakeFirewall()
     {
+        foreach (string code in CodesFrom("DSB_DEMO_PRESET_OFF"))
+            off.Add(code);
         string preset = Environment.GetEnvironmentVariable("DSB_DEMO_PRESET");
         if (string.IsNullOrEmpty(preset))
             return;
@@ -57,28 +67,47 @@ sealed class FakeFirewall : IFirewall
         }
     }
 
-    public void SetLogger(Action<string> logger) { }
+    static HashSet<string> CodesFrom(string variable) =>
+        new HashSet<string>((Environment.GetEnvironmentVariable(variable) ?? "").Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                            .Select(c => c.Trim()), StringComparer.OrdinalIgnoreCase);
+
+    public void SetLogger(Action<string> logger) { log = logger ?? delegate { }; }
 
     public FirewallStatus GetStatus() =>
         new FirewallStatus { Available = true, Enforcing = true, Summary = "Windows Firewall is on (Private network). [demo]" };
 
-    public Dictionary<string, HashSet<string>> GetRules(IEnumerable<string> probeCodes)
+    public FirewallRules GetRules(IEnumerable<string> probeCodes)
     {
         lock (rules)
-            return rules.ToDictionary(kv => kv.Key, kv => new HashSet<string>(kv.Value), StringComparer.OrdinalIgnoreCase);
+        {
+            var result = new FirewallRules();
+            foreach (KeyValuePair<string, HashSet<string>> rule in rules)
+                result.AddBlock(rule.Key, rule.Value);
+            foreach (string code in off)
+                result.TurnedOff.Add(code);
+            return result;
+        }
     }
 
+    // Same steps as WindowsFirewall.AddPopRule: delete the old rule, or reuse it when Windows won't let go of it.
     public void AddPopRule(RelayPop pop)
     {
         Thread.Sleep(30);
+        string name = AppInfo.RulePrefix + pop.Code;
+        RuleRemoval old = RuleRemover.RemoveAll(new DemoRuleStore(this, pop.Code), name, pop.Code, log);
         lock (rules)
+        {
+            off.Remove(pop.Code);
             rules[pop.Code] = new HashSet<string>(pop.Relays);
+        }
+        if (old == RuleRemoval.TurnedOff)
+            log("Windows wouldn't delete the old rule \"" + name + "\", so it was updated and switched back on instead.");
     }
 
     // DSB_DEMO_STUCK_TEST_RULE=1: the first removal of the test rule does nothing, like a rule Windows won't let go of.
     bool stuckTestRule = Environment.GetEnvironmentVariable("DSB_DEMO_STUCK_TEST_RULE") == "1";
 
-    public void RemovePopRule(string code)
+    public RuleRemoval RemovePopRule(string code)
     {
         Thread.Sleep(30);
         lock (rules)
@@ -86,16 +115,62 @@ sealed class FakeFirewall : IFirewall
             if (stuckTestRule && code == SelfTest.RuleCode)
             {
                 stuckTestRule = false;
-                return;
+                return RuleRemoval.Deleted;
             }
-            rules.Remove(code);
         }
+        return RuleRemover.RemoveAll(new DemoRuleStore(this, code), AppInfo.RulePrefix + code, code, log);
     }
 
     public bool IsBlocked(string ip)
     {
         lock (rules)
             return rules.Values.Any(set => set.Contains(ip));
+    }
+
+    // Windows' answer when it can't find a rule: HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND).
+    static Exception NotFound() => new FileNotFoundException("The system cannot find the file specified. (Exception from HRESULT: 0x80070002)");
+
+    sealed class DemoRuleStore : IRuleStore
+    {
+        readonly FakeFirewall owner;
+        readonly string code;
+
+        public DemoRuleStore(FakeFirewall owner, string code)
+        {
+            this.owner = owner;
+            this.code = code;
+        }
+
+        public bool Exists(string name)
+        {
+            lock (owner.rules)
+                return owner.rules.ContainsKey(code) || owner.off.Contains(code);
+        }
+
+        public void Delete(string name)
+        {
+            lock (owner.rules)
+            {
+                if (owner.stuck.Contains(code) || owner.stuckHard.Contains(code))
+                    throw NotFound();
+                if (!owner.rules.Remove(code) && !owner.off.Remove(code))
+                    throw NotFound();
+            }
+        }
+
+        public int TurnOffAll(string name)
+        {
+            lock (owner.rules)
+            {
+                if (owner.stuckHard.Contains(code))
+                    throw NotFound();
+                owner.rules.Remove(code);
+                owner.off.Add(code);
+                return 1;
+            }
+        }
+
+        public void Reopen() { }
     }
 }
 
