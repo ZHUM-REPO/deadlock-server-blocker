@@ -1,6 +1,7 @@
 # Builds and tests Deadlock Server Blocker on a real Windows machine for every push and pull request.
-# Pushing a version tag (v1.9.0, ...) also publishes a GitHub release with the exe, its SHA-256 and the source;
-# the app's updater installs from the latest release.
+# A release with the exe, its SHA-256 and the source is published when a version tag (v1.11.0, ...) is pushed, or
+# when someone runs this workflow by hand from the Actions tab with "Publish" ticked. The app's updater installs
+# from the latest release.
 name: Build and test
 
 on:
@@ -9,9 +10,14 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish this version as a release (only from main, after the Windows tests pass)"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write   # publishing releases from version tags
+  contents: write   # publishing releases
 
 jobs:
   windows:
@@ -73,14 +79,19 @@ jobs:
           path: dist/*
 
       - name: Publish the release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+          TAG="v$VERSION"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
             echo "::error::Tag $GITHUB_REF_NAME doesn't match the version in the .csproj ($VERSION)."
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG is already published. Raise <Version> in the .csproj for a new release."
             exit 1
           fi
           # Release notes: this version's entry under "## Versions" in the README.
@@ -90,4 +101,5 @@ jobs:
             on { sub(/^  /, ""); print }
           ' README.md > notes.md
           cat notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --title "Deadlock Server Blocker $VERSION" --notes-file notes.md
+          # From a manual run the tag doesn't exist yet, so it's created on the commit that was just tested.
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Deadlock Server Blocker $VERSION" --notes-file notes.md
